@@ -226,7 +226,8 @@
       "messagingSettings": "Messaging",
       "suppressed": "Held-back messages",
       "rentalOrders": "Rental orders",
-      "buktiPotong": "Withholding slips"
+      "buktiPotong": "Withholding slips",
+      "priceAdjustments": "Price adjustments"
     },
     "badgeGroup": "{count} waiting in {group}",
     "badgeUnread": "{count} unread messages",
@@ -1026,7 +1027,8 @@
   "requests": {
     "type": {
       "CANCEL": "Cancellation",
-      "CHANGE_START_DATE": "Start date change"
+      "CHANGE_START_DATE": "Start date change",
+      "PRICE_ADJUSTMENT": "Special price"
     },
     "status": {
       "PENDING": "Awaiting decision",
@@ -1695,6 +1697,66 @@
       "paymentVerifyLink": "Open to verify",
       "checkinDone": "Rental active — the unit has been handed over.",
       "checkinTodo": "The rental becomes active automatically once the contract is signed and the first payment verified; hand the unit over then."
+    }
+  },
+  "price": {
+    "actions": {
+      "open": "Request special price",
+      "sent": "Special price request sent — waiting for approval.",
+      "applied": "Special price applied."
+    },
+    "figures": {
+      "list": "List price",
+      "agreed": "Agreed price",
+      "discount": "Discount",
+      "perMonth": "{amount}/month",
+      "discountValue": "{amount}/month ({pct}%)",
+      "appliesTo": "Applies to",
+      "firstMonths": "the first {months} months",
+      "wholeTerm": "the whole term ({months} months)",
+      "wholeLease": "the whole lease",
+      "totalTerm": "Value over the term",
+      "totalValue": "{agreed} (list {list}, saves {discount})",
+      "adminFee": "Admin fee",
+      "adminFeeValue": "{agreed} (standard {standard})",
+      "requestedBy": "Requested by",
+      "aboveLimit": "Discount above {max}% — the super admin must approve."
+    },
+    "form": {
+      "title": "Request special price",
+      "listLine": "List price {amount}/month",
+      "currentAgreed": "current special price {amount}/month",
+      "mode": "Enter as",
+      "modeRate": "Monthly price",
+      "modePct": "% off",
+      "modeAmount": "Rp off",
+      "rateLabel": "Agreed price (Rp/month)",
+      "pctLabel": "Discount (%)",
+      "amountLabel": "Discount (Rp/month)",
+      "appliesTo": "Applies to",
+      "wholeTerm": "The whole term",
+      "firstMonths": "The first months only",
+      "monthsLabel": "Months",
+      "adminFeeLabel": "Admin fee (empty = standard)",
+      "notADiscount": "This price is not below the list price.",
+      "signedQuestion": "The contract is already signed. After the price change:",
+      "reasonPlaceholder": "E.g. walk-in negotiation, competitor at Rp 900k",
+      "immediate": "You are a super admin: the special price applies at once.",
+      "needsApproval": "A supervisor, finance or admin approves up to {max}% off; above that, the super admin. While it waits, the contract and proforma cannot be generated. The deposit stays on the list price.",
+      "applyNow": "Apply special price"
+    },
+    "list": {
+      "title": "Price adjustments",
+      "intro": "Every negotiated price in this range (by request date): who asked, who decided, and the discount given.",
+      "loadFailed": "Could not load the price adjustments.",
+      "requester": "Requested by",
+      "approver": "Decided by",
+      "requestedAt": "Requested",
+      "totalRequests": "Requests",
+      "totalApproved": "Approved",
+      "totalDiscount": "Approved discount",
+      "totalDiscountHint": "Over the term; an open-ended lease counts one month.",
+      "empty": "No price adjustments in this range."
     }
   }
 }

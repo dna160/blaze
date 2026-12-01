@@ -6,7 +6,7 @@ import { z } from "zod";
  * rejects it. The decider is never the requester.
  */
 
-export const ChangeRequestTypeSchema = z.enum(["CANCEL", "CHANGE_START_DATE"]);
+export const ChangeRequestTypeSchema = z.enum(["CANCEL", "CHANGE_START_DATE", "PRICE_ADJUSTMENT"]);
 export type ChangeRequestTypeValue = z.infer<typeof ChangeRequestTypeSchema>;
 
 export const ChangeRequestStatusSchema = z.enum(["PENDING", "APPROVED", "REJECTED", "WITHDRAWN"]);
@@ -18,6 +18,31 @@ export type SignedContractHandling = z.infer<typeof SignedContractHandlingSchema
 
 const IsoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Tanggal harus berformat YYYY-MM-DD.");
 const Reason = z.string().trim().min(5, "Alasan wajib diisi (minimal 5 karakter).").max(500);
+
+/**
+ * PRD go-live 2 §15.1 — a negotiated price. `monthlyRate` is the agreed monthly
+ * rent in whole rupiah (the console converts "% off" and "Rp off" into it). The
+ * deposit is not part of it: it stays derived from the list rent.
+ */
+export const PriceAdjustmentAppliesToSchema = z.enum(["WHOLE_TERM", "FIRST_N_MONTHS"]);
+export type PriceAdjustmentAppliesTo = z.infer<typeof PriceAdjustmentAppliesToSchema>;
+
+export const PriceAdjustmentInputSchema = z
+  .object({
+    monthlyRate: z.number().int().positive(),
+    appliesTo: PriceAdjustmentAppliesToSchema.default("WHOLE_TERM"),
+    /** Months the agreed rate covers when appliesTo = FIRST_N_MONTHS. */
+    months: z.number().int().min(1).max(120).optional(),
+    /** Omit to keep the standard admin fee. */
+    adminFee: z.number().int().min(0).optional(),
+    /** Required when the contract is already signed. */
+    signedContract: SignedContractHandlingSchema.optional(),
+  })
+  .refine((v) => v.appliesTo !== "FIRST_N_MONTHS" || v.months !== undefined, {
+    message: "Isi jumlah bulan untuk harga khusus beberapa bulan pertama.",
+    path: ["months"],
+  });
+export type PriceAdjustmentInput = z.infer<typeof PriceAdjustmentInputSchema>;
 
 export const CreateChangeRequestSchema = z.discriminatedUnion("type", [
   z.object({
@@ -34,6 +59,12 @@ export const CreateChangeRequestSchema = z.discriminatedUnion("type", [
     assetId: z.string().uuid().optional(),
     /** Required when the contract is already signed. */
     signedContract: SignedContractHandlingSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("PRICE_ADJUSTMENT"),
+    bookingId: z.string().uuid(),
+    reason: Reason,
+    price: PriceAdjustmentInputSchema,
   }),
 ]);
 export type CreateChangeRequest = z.infer<typeof CreateChangeRequestSchema>;
@@ -76,6 +107,11 @@ const ApprovalRuleSchema = z.object({
 export const UpdateApprovalPolicySchema = z.object({
   CANCEL: ApprovalRuleSchema.optional(),
   CHANGE_START_DATE: ApprovalRuleSchema.optional(),
+  PRICE_ADJUSTMENT: ApprovalRuleSchema.optional(),
+  /** §12 Q12 — up to what discount the PRICE_ADJUSTMENT approvers decide alone; above it `aboveLimit` approves. */
+  priceAdjustment: z
+    .object({ maxDiscountPct: z.number().min(0).max(100).optional(), aboveLimit: ApprovalRuleSchema.optional() })
+    .optional(),
 });
 export type UpdateApprovalPolicy = z.infer<typeof UpdateApprovalPolicySchema>;
 
@@ -84,9 +120,13 @@ export interface ApprovalRuleDto {
   scope: "ORGANIZATION" | "ANY";
 }
 
+export interface ApprovalPolicyBodyDto extends Record<ChangeRequestTypeValue, ApprovalRuleDto> {
+  priceAdjustment: { maxDiscountPct: number; aboveLimit: ApprovalRuleDto };
+}
+
 export interface ApprovalPolicyDto {
-  policy: Record<ChangeRequestTypeValue, ApprovalRuleDto>;
-  defaults: Record<ChangeRequestTypeValue, ApprovalRuleDto>;
+  policy: ApprovalPolicyBodyDto;
+  defaults: ApprovalPolicyBodyDto;
   /** False for everyone but an organization-scoped admin. */
   canEdit: boolean;
 }
@@ -105,6 +145,8 @@ export interface ChangeRequestDto {
     previousAssetId?: string | null;
     previousAssetCode?: string | null;
     signedContract?: SignedContractHandling;
+    /** PRICE_ADJUSTMENT — figures as they stood when it was requested. */
+    price?: PriceAdjustmentSummaryDto;
   };
   requestedBy: { id: string; name: string };
   requestedAt: string;
@@ -141,6 +183,30 @@ export interface ChangeRequestDto {
   canWithdraw: boolean;
 }
 
+/** What a price request means, for the request card and the price-adjustments list (§15.1). */
+export interface PriceAdjustmentSummaryDto {
+  listPrice: number;
+  agreedPrice: number;
+  /** listPrice - agreedPrice, per month (negative: above the list rate). */
+  discountPerMonth: number;
+  discountPct: number;
+  appliesTo: PriceAdjustmentAppliesTo;
+  /** Months at the agreed rate (the whole term for WHOLE_TERM; null for an open-ended lease). */
+  months: number | null;
+  termMonths: number | null;
+  /** Rent over the term at the list rate and at the agreed rate (null for an open-ended lease). */
+  totalAtList: number | null;
+  totalAgreed: number | null;
+  /** Discount over the term: totalAtList - totalAgreed. */
+  totalDiscount: number | null;
+  /** Standard admin fee, and the requested one (null = unchanged). */
+  standardAdminFee: number | null;
+  adminFee: number | null;
+  /** Above the policy limit: only `aboveLimit` (default: the super admin) may approve. */
+  aboveLimit: boolean;
+  maxDiscountPct: number;
+}
+
 export interface ChangeRequestSummaryDto {
   /** Pending requests the signed-in user could decide — the sidebar badge. */
   pendingForMe: number;
@@ -166,6 +232,57 @@ export interface ChangeRequestOptionsDto {
   pending: Array<{ id: string; type: ChangeRequestTypeValue }>;
   /** A super admin's cancellation takes effect at once. */
   cancelIsImmediate: boolean;
+  /** §15 — a price request is possible (needs create_booking; not on a finished booking). */
+  canAdjustPrice: boolean;
+  adjustPriceBlockedReason: string | null;
+  /** The list monthly rate and admin fee from the booking's price snapshot, and the agreed one if any. */
+  listPrice: number;
+  standardAdminFee: number | null;
+  agreedPrice: number | null;
+  maxDiscountPct: number;
+  /** A super admin's own price request takes effect at once. */
+  priceIsImmediate: boolean;
+}
+
+/** `GET /change-requests/price-adjustments` — §15.4 list (and its CSV). */
+export const PriceAdjustmentListQuerySchema = z.object({
+  from: IsoDate.optional(),
+  to: IsoDate.optional(),
+  status: z.enum(["PENDING", "APPROVED", "REJECTED", "WITHDRAWN", "ALL"]).default("ALL"),
+  requestedBy: z.string().uuid().optional(),
+  decidedBy: z.string().uuid().optional(),
+});
+export type PriceAdjustmentListQuery = z.infer<typeof PriceAdjustmentListQuerySchema>;
+
+export interface PriceAdjustmentRowDto {
+  id: string;
+  status: ChangeRequestStatusValue;
+  requestedAt: string;
+  decidedAt: string | null;
+  requestedBy: { id: string; name: string };
+  decidedBy: { id: string; name: string } | null;
+  reason: string;
+  decisionNote: string | null;
+  bookingId: string;
+  customerName: string;
+  customerNumber: number | null;
+  assetCode: string | null;
+  contractNumber: string | null;
+  price: PriceAdjustmentSummaryDto;
+}
+
+export interface PriceAdjustmentListDto {
+  from: string | null;
+  to: string | null;
+  rows: PriceAdjustmentRowDto[];
+  /** People who requested or decided one, for the filters. */
+  people: Array<{ id: string; name: string }>;
+  totals: {
+    count: number;
+    approved: number;
+    /** Sum of `totalDiscount` over APPROVED rows (term leases); open-ended leases count one month. */
+    approvedDiscount: number;
+  };
 }
 
 export interface AvailableUnitsForDateDto {

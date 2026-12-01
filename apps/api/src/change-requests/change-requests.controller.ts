@@ -1,12 +1,14 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import {
   AmendChangeRequestSchema,
   ChangeRequestListQuerySchema,
   CreateChangeRequestSchema,
   DecideChangeRequestSchema,
+  PriceAdjustmentListQuerySchema,
   UpdateApprovalPolicySchema,
 } from "@rentos/contracts";
+import type { Response } from "express";
 
 import { CurrentTenant } from "../common/decorators/current-tenant.decorator.js";
 import { CurrentUser } from "../common/decorators/current-user.decorator.js";
@@ -16,12 +18,13 @@ import { JwtAuthGuard } from "../common/guards/jwt-auth.guard.js";
 import { StaffGuard } from "../common/guards/staff.guard.js";
 import { ZodValidationPipe } from "../common/pipes/zod-validation.pipe.js";
 import type { AuthenticatedUser } from "../common/types/express-request.js";
+import { CSV_BOM, csvAmount, csvDateTime, csvFilename, toCsv } from "../reporting/csv.util.js";
 import type { ResolvedTenant } from "../tenancy/tenancy.service.js";
 
 import { ChangeRequestsService } from "./change-requests.service.js";
 
 /**
- * PRD go-live 2 §4 — booking change requests (cancel, change start date).
+ * PRD go-live 2 §4 / §15 — booking change requests (cancel, change start date, negotiated price).
  *
  * Reading is open to every staff role of the branch (a requester follows their
  * own request; an approver sees what waits). FILING needs the
@@ -76,6 +79,83 @@ export class ChangeRequestsController {
     @Query(new ZodValidationPipe(ChangeRequestListQuerySchema)) query: ReturnType<typeof ChangeRequestListQuerySchema.parse>,
   ) {
     return this.changeRequests.list(user, tenant, query);
+  }
+
+  /**
+   * PRD go-live 2 §15.4 — "Harga khusus / Price adjustments": the price
+   * requests in a range, by request date. For those who approve prices and
+   * those who run reports.
+   */
+  @Get("price-adjustments")
+  @UseGuards(CapabilityGuard)
+  @RequireCapability("approve_price", "run_reports")
+  priceAdjustments(
+    @CurrentTenant() tenant: ResolvedTenant,
+    @Query(new ZodValidationPipe(PriceAdjustmentListQuerySchema)) query: ReturnType<typeof PriceAdjustmentListQuerySchema.parse>,
+  ) {
+    return this.changeRequests.priceAdjustments(tenant, query);
+  }
+
+  /** `{branchCode}_price-adjustments_{from}_{to}.csv` — whole-rupiah amounts, WIB timestamps (§2.4). */
+  @Get("price-adjustments.csv")
+  @UseGuards(CapabilityGuard)
+  @RequireCapability("approve_price", "run_reports")
+  async priceAdjustmentsCsv(
+    @CurrentTenant() tenant: ResolvedTenant,
+    @Query(new ZodValidationPipe(PriceAdjustmentListQuerySchema)) query: ReturnType<typeof PriceAdjustmentListQuerySchema.parse>,
+    @Res() res: Response,
+  ) {
+    const data = await this.changeRequests.priceAdjustments(tenant, query);
+    const tz = tenant.timezone || "Asia/Jakarta";
+    const columns = [
+      "requested_at",
+      "status",
+      "customer_number",
+      "customer",
+      "contract_number",
+      "unit",
+      "list_price",
+      "agreed_price",
+      "discount",
+      "discount_pct",
+      "applies_to",
+      "months",
+      "total_discount",
+      "admin_fee",
+      "requested_by",
+      "approved_by",
+      "decided_at",
+      "reason",
+      "decision_note",
+    ];
+    const rows = data.rows.map((r) => ({
+      requested_at: csvDateTime(r.requestedAt, tz),
+      status: r.status,
+      customer_number: r.customerNumber,
+      customer: r.customerName,
+      contract_number: r.contractNumber,
+      unit: r.assetCode,
+      list_price: csvAmount(r.price.listPrice),
+      agreed_price: csvAmount(r.price.agreedPrice),
+      discount: csvAmount(r.price.discountPerMonth),
+      discount_pct: r.price.discountPct,
+      applies_to: r.price.appliesTo,
+      months: r.price.months,
+      total_discount: csvAmount(r.price.totalDiscount),
+      admin_fee: csvAmount(r.price.adminFee),
+      requested_by: r.requestedBy.name,
+      // The decider of an APPROVED request; empty otherwise (rejected ones keep it in decision_note's row via status).
+      approved_by: r.status === "APPROVED" ? (r.decidedBy?.name ?? null) : null,
+      decided_at: csvDateTime(r.decidedAt, tz),
+      reason: r.reason,
+      decision_note: r.decisionNote,
+    }));
+    const branch = await this.changeRequests.branchForFilename(tenant);
+    const filename = csvFilename(branch, "price-adjustments", data.from && data.to ? { from: data.from, to: data.to } : null);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+    res.send(`${CSV_BOM}${toCsv(rows, columns)}`);
   }
 
   @Get(":id")

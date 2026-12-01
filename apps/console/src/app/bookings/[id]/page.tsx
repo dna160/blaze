@@ -365,11 +365,17 @@ export default function BookingDetailPage() {
       <div className="mt-6 rounded-lg border border-brand-600/10 bg-white p-5" data-testid="booking-change-requests">
         <h2 className="font-medium">{t("booking.changeRequests")}</h2>
         <p className="mt-1 text-xs text-brand-700/60">{t("booking.changeRequestsHint")}</p>
-        {canDo(authClient.getUser(), "request_booking_change") && ["PENDING_APPROVAL", "NEEDS_INFO", "APPROVED"].includes(booking.status) && (
-          <div className="mt-3">
-            <ChangeRequestActions bookingId={booking.id} onChanged={() => { setChangeReload((n) => n + 1); load(); }} />
-          </div>
-        )}
+        {(() => {
+          const user = authClient.getUser();
+          const bookingChanges = canDo(user, "request_booking_change") && ["PENDING_APPROVAL", "NEEDS_INFO", "APPROVED"].includes(booking.status);
+          // §15 — a special price can still be agreed while the rental runs (unpaid invoices are reissued).
+          const priceChange = canDo(user, "create_booking") && ["PENDING_APPROVAL", "NEEDS_INFO", "APPROVED", "ACTIVE", "RENEWING", "SUSPENDED", "NOTICE_GIVEN"].includes(booking.status);
+          return bookingChanges || priceChange ? (
+            <div className="mt-3">
+              <ChangeRequestActions bookingId={booking.id} bookingChanges={bookingChanges} onChanged={() => { setChangeReload((n) => n + 1); load(); }} />
+            </div>
+          ) : null;
+        })()}
         <div className="mt-3">
           <ChangeRequestPanel bookingId={booking.id} reloadKey={changeReload} />
         </div>

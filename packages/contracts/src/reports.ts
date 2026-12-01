@@ -108,6 +108,11 @@ export interface SalesTransactionRow {
   status: string;
   recordedBy: string | null;
   verifiedBy: string | null;
+  /** PRD go-live 2 §15.4 — the monthly rent of the invoice's rental: catalogue rate, agreed rate, their difference, and who approved the agreed one. */
+  listPrice: string | null;
+  agreedPrice: string | null;
+  discount: string | null;
+  approvedBy: string | null;
   /** PRD go-live 2 §14.4 — STOREFRONT, WALK_IN or LEGACY; null for a rental-order invoice. */
   channel: string | null;
 }

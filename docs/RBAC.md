@@ -84,7 +84,8 @@ super-user for cross-org operations and keeps its existing behaviour.
 | **Verify** payment (maker-checker) | ✔ | ✔ | — | — |
 | Void / cancel invoice | ✔ | — | ✔ | — |
 | Backdate contract or invoice | ✔ | — | ✔ | — |
-| Manual price override | ✔ | — | ✔ | — |
+| Manual price override (`price_override`; admins only since go-live 2 §15 — supervisors use a special-price request) | ✔ | — | — | — |
+| Approve a special price (`approve_price`, go-live 2 §15; up to the discount limit, see below) | ✔ | ✔ | ✔ | — |
 | Approve deposit refund | ✔ | ✔ | — | — |
 | Run + export reports (`run_reports`) | ✔ | ✔ | **—** | — |
 | Read invoices, deposits, contracts (lists, no capability: any staff) | ✔ | ✔ | ✔ | ✔ |
@@ -106,6 +107,15 @@ and scope, so it follows `Organization.approvalPolicy` (defaults, PRD go-live 2
 Admin) only; a **start-date change** by a SUPERVISOR or ADMIN of either scope who
 covers the branch. The decider is never the requester. Implemented with the change
 requests (§4), not here.
+
+**Special prices (go-live 2 §15).** Anyone who can create a booking may ask for a
+negotiated monthly rate (`PRICE_ADJUSTMENT` change request). A SUPERVISOR, FINANCE
+or ADMIN (`approve_price`) decides it while the discount is at most
+`Organization.approvalPolicy.priceAdjustment.maxDiscountPct` (default **10%**);
+above that only an ADMIN at ORGANIZATION scope (Super Admin) may. The requester
+never decides their own request; a Super Admin's own request applies at once and
+is audited as self-approved. While a request is pending, the contract and
+proforma cannot be generated.
 
 ### The four denials that gate R0
 

@@ -30,7 +30,8 @@ describe("RBAC capability matrix (BUILD-SPEC C2, docs/RBAC.md §3) — cell by c
     verify_payment: [true, true, false, false],
     void_invoice: [true, false, true, false],
     backdate: [true, false, true, false],
-    price_override: [true, false, true, false],
+    // PRD go-live 2 §15.1 — a price changes only through an approved request; the direct override is admins only.
+    price_override: [true, false, false, false],
     approve_deposit_refund: [true, true, false, false],
     // PRD go-live 2 §6.2 — supervisors do not see Finance reports.
     run_reports: [true, true, false, false],
@@ -41,6 +42,7 @@ describe("RBAC capability matrix (BUILD-SPEC C2, docs/RBAC.md §3) — cell by c
     // PRD go-live 2 §4 / §5.1 — request (not approve) a booking change; upload KYC for a walk-in.
     request_booking_change: [true, false, true, true],
     upload_kyc_on_behalf: [true, false, true, true],
+    approve_price: [true, true, true, false],
   };
 
   const roles = [admin, finance, spv, staff];

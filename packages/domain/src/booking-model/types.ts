@@ -28,6 +28,15 @@ export interface PricingConfig {
   dailyRate?: Decimal;
   /** RECURRING_LEASE only — per-week rate, used when the booking's rateTier is WEEKLY. */
   weeklyRate?: Decimal;
+  /**
+   * PRD go-live 2 §15 — a negotiated price. When set, `basePrice` is the AGREED
+   * monthly rate and `listPrice` the catalogue rate it was negotiated from.
+   */
+  listPrice?: Decimal;
+  /** What the deposit is computed from; defaults to `basePrice`. §15.1: the list rent, unless the branch lets the deposit be negotiated. */
+  depositBasePrice?: Decimal;
+  /** §15.3 `featureFlags.showDiscountOnInvoice` — print "Harga normal" + a "Potongan" line instead of one rent line at the agreed price. */
+  showDiscountOnInvoice?: boolean;
 }
 
 export interface BookingWindow {

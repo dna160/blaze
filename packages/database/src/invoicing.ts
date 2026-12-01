@@ -45,7 +45,43 @@ export interface BookingForInvoicing {
   priceSnapshot: unknown;
 }
 
-export function toPricingConfig(priceSnapshot: unknown): PricingConfig {
+/**
+ * PRD go-live 2 §15.2 — the negotiated price, as approval writes it into
+ * `Booking.priceSnapshot` next to the catalogue figures (`basePrice` stays the
+ * LIST rate; `listPrice` repeats it for reporting).
+ */
+export interface NegotiatedPriceSnapshot {
+  listPrice?: number;
+  overrideMonthlyRate?: number;
+  overrideAppliesTo?: "WHOLE_TERM" | "FIRST_N_MONTHS";
+  /** FIRST_N_MONTHS: months 0..n-1 of the lease are billed at the agreed rate. */
+  overrideMonths?: number;
+  adminFeeOverride?: number;
+  priceAdjustmentId?: string;
+  /** The branch let the deposit be negotiated too (featureFlags.depositNegotiable): it follows the agreed rate. */
+  depositFromAgreedRate?: boolean;
+}
+
+/** The negotiated part of a snapshot, or null when the price is the catalogue price. */
+export function negotiatedPrice(priceSnapshot: unknown): (NegotiatedPriceSnapshot & { overrideMonthlyRate: number }) | null {
+  const p = (priceSnapshot ?? {}) as NegotiatedPriceSnapshot;
+  return typeof p.overrideMonthlyRate === "number" && p.overrideMonthlyRate > 0 ? (p as NegotiatedPriceSnapshot & { overrideMonthlyRate: number }) : null;
+}
+
+/** Does the agreed rate cover month `monthIndex` (0 = the first month) of the lease? */
+export function agreedRateApplies(n: NegotiatedPriceSnapshot, monthIndex: number): boolean {
+  if (n.overrideAppliesTo !== "FIRST_N_MONTHS") return true;
+  return monthIndex < (n.overrideMonths ?? 0);
+}
+
+export interface PricingContext {
+  /** Which month of the lease is being billed (0 = first). Decides FIRST_N_MONTHS overrides. */
+  monthIndex?: number;
+  /** §15.3 featureFlags.showDiscountOnInvoice. */
+  showDiscountOnInvoice?: boolean;
+}
+
+export function toPricingConfig(priceSnapshot: unknown, context: PricingContext = {}): PricingConfig {
   const p = priceSnapshot as {
     basePrice: number;
     currency: string;
@@ -57,7 +93,7 @@ export function toPricingConfig(priceSnapshot: unknown): PricingConfig {
     dailyRate?: number;
     weeklyRate?: number;
   };
-  return {
+  const config: PricingConfig = {
     basePrice: money(p.basePrice),
     currency: p.currency,
     adminFee: p.adminFee !== undefined ? money(p.adminFee) : undefined,
@@ -68,6 +104,33 @@ export function toPricingConfig(priceSnapshot: unknown): PricingConfig {
     dailyRate: p.dailyRate !== undefined ? money(p.dailyRate) : undefined,
     weeklyRate: p.weeklyRate !== undefined ? money(p.weeklyRate) : undefined,
   };
+  // §15.2 — honour an approved negotiated price, as generateRentalOrderInvoice does for orders.
+  const n = negotiatedPrice(priceSnapshot);
+  if (!n) return config;
+  const list = money(n.listPrice ?? p.basePrice);
+  if (n.adminFeeOverride !== undefined) config.adminFee = money(n.adminFeeOverride);
+  // The deposit is one month of the LIST rent (§12 Q13 default), wherever the agreed rate applies or not.
+  if (!n.depositFromAgreedRate) config.depositBasePrice = list;
+  if (agreedRateApplies(n, context.monthIndex ?? 0)) {
+    config.basePrice = money(n.overrideMonthlyRate);
+    config.listPrice = list;
+    config.showDiscountOnInvoice = Boolean(context.showDiscountOnInvoice);
+    if (n.depositFromAgreedRate) config.depositBasePrice = money(n.overrideMonthlyRate);
+  }
+  return config;
+}
+
+/** §15.3 — does the branch print "Harga normal" + "Potongan" instead of one rent line? (tenants sit outside RLS) */
+async function showDiscountOnInvoice(tx: Prisma.TransactionClient, tenantId: string): Promise<boolean> {
+  const t = await tx.tenant.findUnique({ where: { id: tenantId }, select: { featureFlags: true } });
+  return ((t?.featureFlags ?? {}) as Record<string, unknown>).showDiscountOnInvoice === true;
+}
+
+/** Whole months from the lease start to `at` (0 for the first month) — which month a recurring cycle bills. */
+export function leaseMonthIndex(startDate: Date, at: Date): number {
+  let months = (at.getUTCFullYear() - startDate.getUTCFullYear()) * 12 + (at.getUTCMonth() - startDate.getUTCMonth());
+  if (at.getUTCDate() < startDate.getUTCDate()) months -= 1;
+  return Math.max(0, months);
 }
 
 function dueDateFor(issueDate: Date): Date {
@@ -246,13 +309,14 @@ export async function generateTermPaymentSchedule(
   if (!strategy.computeCycleInvoice) {
     throw new Error(`${booking.bookingModel} does not support term payment schedules.`);
   }
-  const pricing = toPricingConfig(booking.priceSnapshot);
+  const showDiscount = await showDiscountOnInvoice(tx, tenantId);
+  const pricingFor = (monthIndex: number) => toPricingConfig(booking.priceSnapshot, { monthIndex, showDiscountOnInvoice: showDiscount });
   const tax = { isTenantPkp };
   const issuedOn = options.issuedOn ?? new Date();
   const schedule = computeTermSchedule(booking.startDate, booking.termMonths, { leadDays: options.leadDays, issuedOn });
 
   const window: BookingWindow = { startDate: booking.startDate, termMonths: booking.termMonths, rateTier: booking.rateTier };
-  const proformaDraft = strategy.computeInitialInvoice(window, pricing, tax);
+  const proformaDraft = strategy.computeInitialInvoice(window, pricingFor(0), tax);
   const proforma = await persistInvoice(tx, tenantId, tenantSlug, booking, proformaDraft, {
     dueDate: schedule[0]!.dueDate,
     scheduleIndex: 0,
@@ -260,7 +324,7 @@ export async function generateTermPaymentSchedule(
 
   const cycles = [];
   for (const period of schedule.slice(1)) {
-    const draft = strategy.computeCycleInvoice(period.periodStart, period.periodEnd, pricing, tax);
+    const draft = strategy.computeCycleInvoice(period.periodStart, period.periodEnd, pricingFor(period.index), tax);
     cycles.push(
       await persistInvoice(tx, tenantId, tenantSlug, booking, draft, {
         scheduled: { issueDate: period.issueDate, dueDate: period.dueDate, provisionalNumber: provisionalInvoiceNumber(booking.id, period.index) },
@@ -269,6 +333,58 @@ export async function generateTermPaymentSchedule(
     );
   }
   return { proforma, cycles };
+}
+
+/**
+ * PRD go-live 2 §15.2.4 — re-bill some slots of a term's schedule after its
+ * price changed: the slots whose unpaid invoices were just voided, and only
+ * those (a paid invoice is never rewritten). A slot that was ISSUED comes back
+ * ISSUED, with a real number in the same series and the same due date; a
+ * SCHEDULED one comes back SCHEDULED for its period. Slot 0 is the proforma
+ * (rent + admin fee + deposit).
+ */
+export async function reissueTermScheduleSlots(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  tenantSlug: string,
+  isTenantPkp: boolean,
+  booking: BookingForInvoicing & { termMonths: number },
+  slots: ReadonlyArray<{ scheduleIndex: number; issued: boolean; dueDate: Date }>,
+  options: { leadDays?: number } = {},
+) {
+  const strategy = getBookingModelStrategy(booking.bookingModel);
+  if (!strategy.computeCycleInvoice) throw new Error(`${booking.bookingModel} does not support term payment schedules.`);
+  const showDiscount = await showDiscountOnInvoice(tx, tenantId);
+  const pricingFor = (monthIndex: number) => toPricingConfig(booking.priceSnapshot, { monthIndex, showDiscountOnInvoice: showDiscount });
+  const tax = { isTenantPkp };
+  const schedule = computeTermSchedule(booking.startDate, booking.termMonths, { leadDays: options.leadDays });
+  const window: BookingWindow = { startDate: booking.startDate, termMonths: booking.termMonths, rateTier: booking.rateTier };
+
+  const issued = [];
+  for (const slot of [...slots].sort((a, b) => a.scheduleIndex - b.scheduleIndex)) {
+    const period = schedule.find((p) => p.index === slot.scheduleIndex);
+    if (!period) continue;
+    const draft =
+      slot.scheduleIndex === 0
+        ? strategy.computeInitialInvoice(window, pricingFor(0), tax)
+        : strategy.computeCycleInvoice(period.periodStart, period.periodEnd, pricingFor(period.index), tax);
+    issued.push(
+      await persistInvoice(
+        tx,
+        tenantId,
+        tenantSlug,
+        booking,
+        draft,
+        slot.issued
+          ? { dueDate: slot.dueDate, scheduleIndex: slot.scheduleIndex }
+          : {
+              scheduled: { issueDate: period.issueDate, dueDate: period.dueDate, provisionalNumber: provisionalInvoiceNumber(booking.id, period.index) },
+              scheduleIndex: period.index,
+            },
+      ),
+    );
+  }
+  return issued;
 }
 
 export interface InvoiceLineForCredit {
@@ -325,7 +441,8 @@ export async function generateInitialInvoice(
     rateTier: booking.rateTier,
     termMonths: booking.termMonths ?? undefined,
   };
-  const draft = strategy.computeInitialInvoice(window, toPricingConfig(booking.priceSnapshot), { isTenantPkp });
+  const pricing = toPricingConfig(booking.priceSnapshot, { monthIndex: 0, showDiscountOnInvoice: await showDiscountOnInvoice(tx, tenantId) });
+  const draft = strategy.computeInitialInvoice(window, pricing, { isTenantPkp });
   return persistInvoice(tx, tenantId, tenantSlug, booking, draft);
 }
 
@@ -341,7 +458,12 @@ export async function generateNextCycleInvoice(
   if (!strategy.computeNextCycleInvoice) {
     throw new Error(`${booking.bookingModel} does not support recurring cycle invoices.`);
   }
-  const draft = strategy.computeNextCycleInvoice(cycleStart, toPricingConfig(booking.priceSnapshot), { isTenantPkp });
+  // §15.2.6 — a FIRST_N_MONTHS price ends after its months; WHOLE_TERM stays.
+  const pricing = toPricingConfig(booking.priceSnapshot, {
+    monthIndex: leaseMonthIndex(booking.startDate, cycleStart),
+    showDiscountOnInvoice: await showDiscountOnInvoice(tx, tenantId),
+  });
+  const draft = strategy.computeNextCycleInvoice(cycleStart, pricing, { isTenantPkp });
   return persistInvoice(tx, tenantId, tenantSlug, booking, draft);
 }
 

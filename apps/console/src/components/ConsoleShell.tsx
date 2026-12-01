@@ -61,6 +61,8 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/invoices", label: "items.invoices" },
       { href: "/deposits", label: "items.deposits" },
       { href: "/bukti-potong", label: "items.buktiPotong", capability: "record_payment" },
+      // PRD go-live 2 §15.4 — the negotiated prices, for those who approve them (Finance, Supervisor, Admin).
+      { href: "/price-adjustments", label: "items.priceAdjustments", capability: "approve_price" },
       // PRD go-live 2 §6.2 — reports are Finance's and Admin's; a supervisor does not see them.
       { href: "/reports", label: "items.reports", capability: "run_reports" },
     ],

@@ -22,6 +22,7 @@ import {
   type SalesTransactionRow,
   type SalesTransactionStatus,
 } from "@rentos/contracts";
+import { agreedRateApplies, leaseMonthIndex, negotiatedPrice, type Prisma } from "@rentos/database";
 
 import { CrmService } from "../crm/crm.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
@@ -435,9 +436,22 @@ export class ReportingService {
               select: {
                 id: true,
                 invoiceNumber: true,
+                scheduleIndex: true,
+                periodStart: true,
+                lines: { where: { lineType: { in: ["RENT", "DISCOUNT"] } }, select: { lineType: true, amount: true } },
                 customer: { select: { id: true, fullName: true, companyName: true, phone: true, customerNumber: true } },
-                booking: { select: { channel: true, asset: { select: { code: true } }, contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } } } },
-                rentalOrder: { select: { asset: { select: { code: true } }, contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } } } },
+                booking: {
+                  select: {
+                    channel: true,
+                    startDate: true,
+                    priceSnapshot: true,
+                    asset: { select: { code: true } },
+                    contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } },
+                  },
+                },
+                rentalOrder: {
+                  select: { priceSnapshot: true, asset: { select: { code: true } }, contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } } },
+                },
               },
             },
           },
@@ -507,12 +521,14 @@ export class ReportingService {
         if (status === "SUCCEEDED") return isReceived(p);
         return p.status === status;
       };
+      const priceOf = await invoicePriceColumns(tx, payments.map((p) => p.invoice));
       const transactions: SalesTransactionRow[] = payments
         .filter(wanted)
         .map((p) => {
           const at = p.paidAt ?? p.createdAt;
           const owner = p.invoice.rentalOrder ?? p.invoice.booking;
           const c = p.invoice.customer;
+          const price = priceOf({ ...p.invoice, rentLines: p.invoice.lines });
           return {
             paymentId: p.id,
             invoiceId: p.invoice.id,
@@ -532,6 +548,10 @@ export class ReportingService {
             recordedBy: staffName(p.recordedByUserId),
             verifiedBy: staffName(p.verifiedByUserId),
             channel: p.invoice.booking?.channel ?? null,
+            listPrice: price.listPrice === null ? null : String(price.listPrice),
+            agreedPrice: price.agreedPrice === null ? null : String(price.agreedPrice),
+            discount: price.discount === null ? null : String(price.discount),
+            approvedBy: price.approvedBy,
           };
         })
         .sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : x.invoiceNumber.localeCompare(y.invoiceNumber)));
@@ -574,13 +594,31 @@ export class ReportingService {
         include: {
           customer: { select: { fullName: true, companyName: true, phone: true, customerNumber: true } },
           lines: { where: { lineType: "DEPOSIT" }, select: { amount: true } },
-          booking: { select: { asset: { select: { code: true } }, contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } } } },
-          rentalOrder: { select: { asset: { select: { code: true } }, contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } } } },
+          booking: {
+            select: {
+              startDate: true,
+              priceSnapshot: true,
+              asset: { select: { code: true } },
+              contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } },
+            },
+          },
+          rentalOrder: {
+            select: { priceSnapshot: true, asset: { select: { code: true } }, contracts: { orderBy: { createdAt: "desc" }, take: 1, select: { contractNumber: true } } },
+          },
         },
         orderBy: [{ issueDate: "asc" }, { invoiceNumber: "asc" }],
       });
+      const rentLines = await tx.invoiceLine.findMany({
+        where: { invoiceId: { in: invoices.map((i) => i.id) }, lineType: { in: ["RENT", "DISCOUNT"] } },
+        select: { invoiceId: true, lineType: true, amount: true },
+      });
+      const priceOf = await invoicePriceColumns(
+        tx,
+        invoices.map((i) => ({ ...i, rentLines: rentLines.filter((l) => l.invoiceId === i.id) })),
+      );
       return invoices.map((inv): CsvRow => {
         const owner = inv.rentalOrder ?? inv.booking;
+        const price = priceOf({ ...inv, rentLines: rentLines.filter((l) => l.invoiceId === inv.id) });
         return {
           invoiceNumber: inv.invoiceNumber,
           status: inv.status,
@@ -599,10 +637,37 @@ export class ReportingService {
           paidAt: csvDateTime(inv.paidAt, tz),
           voidedAt: csvDateTime(inv.voidedAt, tz),
           voidReason: inv.voidReason,
+          list_price: csvAmount(price.listPrice),
+          agreed_price: csvAmount(price.agreedPrice),
+          discount: csvAmount(price.discount),
+          approved_by: price.approvedBy,
         };
       });
     });
-    const columns = ["invoiceNumber", "status", "customerNumber", "customer", "contractNumber", "unit", "issueDate", "dueDate", "periodStart", "periodEnd", "subtotal", "taxAmount", "totalAmount", "depositAmount", "paidAt", "voidedAt", "voidReason"];
+    const columns = [
+      "invoiceNumber",
+      "status",
+      "customerNumber",
+      "customer",
+      "contractNumber",
+      "unit",
+      "issueDate",
+      "dueDate",
+      "periodStart",
+      "periodEnd",
+      "subtotal",
+      "taxAmount",
+      "totalAmount",
+      "depositAmount",
+      "paidAt",
+      "voidedAt",
+      "voidReason",
+      // PRD go-live 2 §15.4
+      "list_price",
+      "agreed_price",
+      "discount",
+      "approved_by",
+    ];
     return { rows, columns: b.isPkp ? columns : columns.filter((c) => c !== "taxAmount") };
   }
 
@@ -653,6 +718,10 @@ export class ReportingService {
       recordedBy: t.recordedBy,
       verifiedBy: t.verifiedBy,
       channel: t.channel,
+      list_price: csvAmount(t.listPrice),
+      agreed_price: csvAmount(t.agreedPrice),
+      discount: csvAmount(t.discount),
+      approved_by: t.approvedBy,
     };
   }
 
@@ -786,7 +855,7 @@ export class ReportingService {
   salesTransactionsCsv(r: SalesReportResponse): CsvExport {
     return {
       rows: r.transactions.map((t) => this.transactionCsvRow(t)),
-      columns: ["paidAt", "invoiceNumber", "customerNumber", "customer", "contractNumber", "unit", "channel", "method", "provider", "reference", "amount", "status", "recordedBy", "verifiedBy"],
+      columns: ["paidAt", "invoiceNumber", "customerNumber", "customer", "contractNumber", "unit", "channel", "method", "provider", "reference", "amount", "status", "recordedBy", "verifiedBy", "list_price", "agreed_price", "discount", "approved_by"],
     };
   }
 
@@ -847,4 +916,60 @@ function addYears(ymd: string, years: number): string {
   const d = new Date(`${ymd}T00:00:00.000Z`);
   d.setUTCFullYear(d.getUTCFullYear() + years);
   return d.toISOString().slice(0, 10);
+}
+
+/**
+ * PRD go-live 2 §15.4 — per invoice: the monthly rent it was billed from. The
+ * catalogue rate (`list_price`), the rate actually billed (`agreed_price`,
+ * the negotiated one when it covers that month), the difference, and who
+ * approved the negotiated rate. Blank for an invoice with no rental behind it.
+ */
+interface PricedInvoice {
+  scheduleIndex: number | null;
+  periodStart: Date | null;
+  booking: { startDate: Date; priceSnapshot: unknown } | null;
+  rentalOrder: { priceSnapshot: unknown } | null;
+  /** RENT and DISCOUNT lines: what the invoice actually billed for the month (a paid invoice keeps its old price). */
+  rentLines?: Array<{ lineType: string; amount: { toString(): string } }>;
+}
+
+async function invoicePriceColumns(tx: Prisma.TransactionClient, invoices: PricedInvoice[]) {
+  const adjustmentIds = [
+    ...new Set(
+      invoices
+        .map((i) => negotiatedPrice(i.booking?.priceSnapshot)?.priceAdjustmentId)
+        .filter((x): x is string => typeof x === "string"),
+    ),
+  ];
+  const requests = adjustmentIds.length
+    ? await tx.changeRequest.findMany({ where: { id: { in: adjustmentIds } }, select: { id: true, decidedByUserId: true } })
+    : [];
+  const deciderIds = [...new Set(requests.map((r) => r.decidedByUserId).filter((x): x is string => Boolean(x)))];
+  const deciders = deciderIds.length ? await tx.user.findMany({ where: { id: { in: deciderIds } }, select: { id: true, displayName: true, email: true } }) : [];
+  const approverOf = new Map(
+    requests.map((r) => {
+      const u = deciders.find((d) => d.id === r.decidedByUserId);
+      return [r.id, u ? (u.displayName ?? u.email) : null] as const;
+    }),
+  );
+  return (i: PricedInvoice): { listPrice: number | null; agreedPrice: number | null; discount: number | null; approvedBy: string | null } => {
+    const snap = ((i.booking?.priceSnapshot ?? i.rentalOrder?.priceSnapshot) ?? null) as Record<string, unknown> | null;
+    if (!snap || typeof snap.basePrice !== "number") return { listPrice: null, agreedPrice: null, discount: null, approvedBy: null };
+    const list = typeof snap.listPrice === "number" ? snap.listPrice : snap.basePrice;
+    if (i.rentalOrder) {
+      const agreed = typeof snap.overrideMonthlyRate === "number" ? snap.overrideMonthlyRate : list;
+      return { listPrice: list, agreedPrice: agreed, discount: list - agreed, approvedBy: null };
+    }
+    const n = negotiatedPrice(snap);
+    const approvedBy = n?.priceAdjustmentId ? (approverOf.get(n.priceAdjustmentId) ?? null) : null;
+    // What the invoice billed for the month, when it has a full-month rent line — the truth for an
+    // invoice issued (or paid) before the price changed.
+    const billed = i.rentLines && i.rentLines.some((l) => l.lineType === "RENT") ? Math.round(i.rentLines.reduce((s, l) => s + Number(l.amount.toString()), 0)) : null;
+    if (billed !== null && i.scheduleIndex !== null) {
+      return { listPrice: list, agreedPrice: billed, discount: list - billed, approvedBy: n && billed === n.overrideMonthlyRate ? approvedBy : null };
+    }
+    const monthIndex = i.scheduleIndex ?? (i.booking && i.periodStart ? leaseMonthIndex(i.booking.startDate, i.periodStart) : 0);
+    if (!n || !agreedRateApplies(n, monthIndex)) return { listPrice: list, agreedPrice: list, discount: 0, approvedBy: null };
+    return { listPrice: list, agreedPrice: n.overrideMonthlyRate, discount: list - n.overrideMonthlyRate, approvedBy };
+  };
 }
