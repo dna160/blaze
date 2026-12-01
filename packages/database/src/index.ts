@@ -108,6 +108,7 @@ export {
 export {
   getMessagingPause,
   outboundBlock,
+  customerOptOutBlock,
   setMessagingPause,
   recordSuppressed,
   SUPPRESSED_STATUS,

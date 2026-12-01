@@ -1,6 +1,14 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Param, Post, Req, UseGuards } from "@nestjs/common";
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
-import { ApproveBookingRequestSchema, CreateBookingRequestSchema, GiveNoticeRequestSchema, RejectBookingRequestSchema, SignMethodRequestSchema } from "@rentos/contracts";
+import {
+  ApproveBookingRequestSchema,
+  CreateBookingRequestSchema,
+  GiveNoticeRequestSchema,
+  RejectBookingRequestSchema,
+  SignMethodRequestSchema,
+  WalkInBookingRequestSchema,
+  WalkInUnitsQuerySchema,
+} from "@rentos/contracts";
 import type { Request } from "express";
 
 import { CurrentTenant } from "../common/decorators/current-tenant.decorator.js";
@@ -50,6 +58,27 @@ export class BookingController {
       companyName: body.companyName,
       authenticatedCustomerId: session,
     });
+  }
+
+  /** PRD go-live 2 §14 — free units of a type for the walk-in form. Staff with create_booking. */
+  @Get("walk-in/units")
+  @UseGuards(JwtAuthGuard, CapabilityGuard)
+  @RequireCapability("create_booking")
+  walkInUnits(@CurrentTenant() tenant: ResolvedTenant, @Query(new ZodValidationPipe(WalkInUnitsQuerySchema)) query: ReturnType<typeof WalkInUnitsQuerySchema.parse>) {
+    return this.booking.walkInUnits(tenant, query);
+  }
+
+  /** PRD go-live 2 §14 — a walk-in entered at the counter by staff. */
+  @Post("walk-in")
+  @UseGuards(JwtAuthGuard, CapabilityGuard)
+  @RequireCapability("create_booking")
+  createWalkIn(
+    @CurrentTenant() tenant: ResolvedTenant,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body(new ZodValidationPipe(WalkInBookingRequestSchema)) body: ReturnType<typeof WalkInBookingRequestSchema.parse>,
+  ) {
+    if (user.kind !== "STAFF") throw new ForbiddenException("Staff session required.");
+    return this.booking.createWalkIn(tenant, user, body);
   }
 
   @Get("mine")

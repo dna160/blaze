@@ -1,6 +1,7 @@
 import {
   findOrCreateCustomerAccessToken,
   getPrismaClient,
+  customerOptOutBlock,
   outboundBlock,
   recordSuppressed,
   resolveMessagingConfig,
@@ -33,7 +34,10 @@ export async function notify(params: {
 
   // PRD go-live §9.1 — same kill switch as apps/api's NotificationsService.notify.
   // PRD go-live 2 §8.1 — and the test allowlist, which is why it is told the recipient.
-  const blocked = await outboundBlock(prisma, params.tenantId, params.recipient);
+  const blocked =
+    (await outboundBlock(prisma, params.tenantId, params.recipient)) ??
+    // PRD go-live 2 §14.3 — a customer who asked not to be messaged.
+    (await customerOptOutBlock(prisma, params.tenantId, params.customerId, params.recipientRole));
   if (blocked) {
     await withTenantContext(prisma, params.tenantId, (tx) =>
       recordSuppressed(tx, {

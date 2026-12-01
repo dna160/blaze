@@ -120,7 +120,7 @@ export type UpdateMessagingAllowlistRequest = z.infer<typeof UpdateMessagingAllo
 /* ------------------------------------------- suppressed messages (§8.2) */
 
 /** Why a message was held back. Stable codes; the human text travels next to them. */
-export const SuppressionCodeSchema = z.enum(["PAUSED", "NOT_ON_TEST_ALLOWLIST", "UNKNOWN_TENANT"]);
+export const SuppressionCodeSchema = z.enum(["PAUSED", "NOT_ON_TEST_ALLOWLIST", "UNKNOWN_TENANT", "CUSTOMER_OPTED_OUT"]);
 export type SuppressionCodeName = z.infer<typeof SuppressionCodeSchema>;
 
 const IsoDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD");

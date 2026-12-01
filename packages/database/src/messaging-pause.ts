@@ -1,5 +1,7 @@
 import type { Prisma, PrismaClient } from "../generated/client/index.js";
 
+import { withTenantContext } from "./tenant-context.js";
+
 /**
  * The organization-wide messaging kill switch (PRD go-live §9.1).
  *
@@ -42,8 +44,8 @@ export const SUPPRESSED_STATUS = "SUPPRESSED";
  * Why a message was held back — the stable code stored on the SUPPRESSED row
  * (`notifications.suppression_code`) next to the human text (`error`).
  */
-export type SuppressionCode = "PAUSED" | "NOT_ON_TEST_ALLOWLIST" | "UNKNOWN_TENANT";
-export const SUPPRESSION_CODES: readonly SuppressionCode[] = ["PAUSED", "NOT_ON_TEST_ALLOWLIST", "UNKNOWN_TENANT"];
+export type SuppressionCode = "PAUSED" | "NOT_ON_TEST_ALLOWLIST" | "UNKNOWN_TENANT" | "CUSTOMER_OPTED_OUT";
+export const SUPPRESSION_CODES: readonly SuppressionCode[] = ["PAUSED", "NOT_ON_TEST_ALLOWLIST", "UNKNOWN_TENANT", "CUSTOMER_OPTED_OUT"];
 
 export interface OutboundBlock {
   code: SuppressionCode;
@@ -198,6 +200,27 @@ export async function outboundBlock(
     return { code: "NOT_ON_TEST_ALLOWLIST", message: ALLOWLIST_BLOCK_MESSAGE };
   }
   return null;
+}
+
+/**
+ * PRD go-live 2 §14.3 — "Jangan kirim WhatsApp": a customer who asked not to
+ * be messaged gets no automatic message. Only the customer's own copy is held
+ * back; a staff copy (recipientRole ADMIN) of the same event still goes out.
+ * Checked after `outboundBlock`, by both senders (API and worker).
+ */
+export async function customerOptOutBlock(
+  prisma: PrismaClient,
+  tenantId: string,
+  customerId: string | null | undefined,
+  recipientRole: "CUSTOMER" | "ADMIN" | undefined = "CUSTOMER",
+): Promise<OutboundBlock | null> {
+  if (!customerId || recipientRole === "ADMIN") return null;
+  const customer = await withTenantContext(prisma, tenantId, (tx) =>
+    tx.customer.findUnique({ where: { id: customerId }, select: { doNotMessage: true } }),
+  );
+  return customer?.doNotMessage
+    ? { code: "CUSTOMER_OPTED_OUT", message: "Customer asked not to be messaged (Jangan kirim WhatsApp)." }
+    : null;
 }
 
 export async function setMessagingPause(
