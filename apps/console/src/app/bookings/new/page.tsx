@@ -477,7 +477,7 @@ function NewBookingForm() {
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
               <label className={label}>
                 <span>{t("walkIn.priceAs")}</span>
-                <select value={priceMode} onChange={(e) => setPriceMode(e.target.value as "rate" | "percent" | "amount")} className={input}>
+                <select value={priceMode} onChange={(e) => setPriceMode(e.target.value as "rate" | "percent" | "amount")} className={input} data-testid="walkin-pricemode">
                   <option value="rate">{t("walkIn.priceAsRate")}</option>
                   <option value="percent">{t("walkIn.priceAsPercent")}</option>
                   <option value="amount">{t("walkIn.priceAsAmount")}</option>
