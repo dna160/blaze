@@ -15,6 +15,30 @@ function formatPeriod(start: Date, end: Date): string {
   return `${fmt(start, start.getFullYear() !== end.getFullYear())} – ${fmt(end, true)}`;
 }
 
+/**
+ * PRD go-live 2 §15.3 — the rent of one full month. By default one line at the
+ * agreed rate; with `showDiscountOnInvoice` and a negotiated rate below the
+ * list rate, the list rate ("Harga normal") and a negative "Potongan" line,
+ * which nets to the same amount and so to the same PPN.
+ */
+function monthlyRentLines(description: string, pricing: PricingConfig): InvoiceLineDraft[] {
+  const agreed = roundMoney(pricing.basePrice);
+  const list = pricing.listPrice ? roundMoney(pricing.listPrice) : null;
+  if (pricing.showDiscountOnInvoice && list && list.greaterThan(agreed)) {
+    const discount = list.minus(agreed);
+    return [
+      { description: `${description} — harga normal / list price`, quantity: new Decimal(1), unitPrice: list, amount: list, lineType: "RENT" },
+      { description: "Potongan harga / Discount", quantity: new Decimal(1), unitPrice: discount.negated(), amount: discount.negated(), lineType: "DISCOUNT" },
+    ];
+  }
+  return [{ description, quantity: new Decimal(1), unitPrice: agreed, amount: agreed, lineType: "RENT" }];
+}
+
+/** The deposit's base: the list rent when a price was negotiated (§15.1), else the rent. */
+function depositBase(pricing: PricingConfig): Decimal {
+  return pricing.depositBasePrice ?? pricing.basePrice;
+}
+
 class RecurringLeaseStrategy implements BookingModelStrategy {
   readonly kind = "RECURRING_LEASE" as const;
   readonly lifecycleVerbs = ["move_in", "renew", "terminate"] as const;
@@ -44,13 +68,7 @@ class RecurringLeaseStrategy implements BookingModelStrategy {
     const [first] = computeTermSchedule(window.startDate, termMonths);
     if (!first) throw new Error("Empty term schedule.");
 
-    const rentLine: InvoiceLineDraft = {
-      description: `Rent — month 1 of ${termMonths} (${formatPeriod(first.periodStart, first.periodEnd)})`,
-      quantity: new Decimal(1),
-      unitPrice: roundMoney(pricing.basePrice),
-      amount: roundMoney(pricing.basePrice),
-      lineType: "RENT",
-    };
+    const rentLines = monthlyRentLines(`Rent — month 1 of ${termMonths} (${formatPeriod(first.periodStart, first.periodEnd)})`, pricing);
 
     const extraLines: InvoiceLineDraft[] = [];
     if (pricing.adminFee && pricing.adminFee.greaterThan(0)) {
@@ -62,7 +80,7 @@ class RecurringLeaseStrategy implements BookingModelStrategy {
         lineType: "ADMIN_FEE",
       });
     }
-    const deposit = computeDeposit(pricing.depositRule, pricing.basePrice);
+    const deposit = computeDeposit(pricing.depositRule, depositBase(pricing));
     if (deposit.greaterThan(0)) {
       extraLines.push({
         description: "Security deposit (refundable)",
@@ -72,19 +90,12 @@ class RecurringLeaseStrategy implements BookingModelStrategy {
         lineType: "DEPOSIT",
       });
     }
-    return buildInvoiceDraft(rentLine, extraLines, tax, pricing, first.periodStart, first.periodEnd);
+    return buildInvoiceDraft(rentLines, extraLines, tax, pricing, first.periodStart, first.periodEnd);
   }
 
   /** One scheduled cycle of a term (PRD v2 §8): a full month's rent for the given period, nothing else. */
   computeCycleInvoice(periodStart: Date, periodEnd: Date, pricing: PricingConfig, tax: TenantTaxContext): InvoiceDraft {
-    const rentLine: InvoiceLineDraft = {
-      description: `Rent (${formatPeriod(periodStart, periodEnd)})`,
-      quantity: new Decimal(1),
-      unitPrice: roundMoney(pricing.basePrice),
-      amount: roundMoney(pricing.basePrice),
-      lineType: "RENT",
-    };
-    return buildInvoiceDraft(rentLine, [], tax, pricing, periodStart, periodEnd);
+    return buildInvoiceDraft(monthlyRentLines(`Rent (${formatPeriod(periodStart, periodEnd)})`, pricing), [], tax, pricing, periodStart, periodEnd);
   }
 
   /**
@@ -187,7 +198,7 @@ class RecurringLeaseStrategy implements BookingModelStrategy {
         lineType: "ADMIN_FEE",
       });
     }
-    const deposit = computeDeposit(pricing.depositRule, pricing.basePrice);
+    const deposit = computeDeposit(pricing.depositRule, depositBase(pricing));
     if (deposit.greaterThan(0)) {
       extraLines.push({
         description: "Security deposit",
@@ -203,15 +214,8 @@ class RecurringLeaseStrategy implements BookingModelStrategy {
   }
 
   computeNextCycleInvoice(cycleStart: Date, pricing: PricingConfig, tax: TenantTaxContext): InvoiceDraft {
-    const rentLine: InvoiceLineDraft = {
-      description: "Rent (full period)",
-      quantity: new Decimal(1),
-      unitPrice: roundMoney(pricing.basePrice),
-      amount: roundMoney(pricing.basePrice),
-      lineType: "RENT",
-    };
     const periodEnd = periodEndFor(cycleStart, cycleStart.getDate());
-    return buildInvoiceDraft(rentLine, [], tax, pricing, cycleStart, periodEnd);
+    return buildInvoiceDraft(monthlyRentLines("Rent (full period)", pricing), [], tax, pricing, cycleStart, periodEnd);
   }
 
   nextCycleDate(anchorDay: number, from: Date): Date {

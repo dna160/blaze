@@ -9,15 +9,22 @@ import type {
   ChangeRequestSummaryDto,
   CreateChangeRequest,
   DecideChangeRequest,
+  PriceAdjustmentInput,
+  PriceAdjustmentListDto,
+  PriceAdjustmentListQuery,
+  PriceAdjustmentRowDto,
+  PriceAdjustmentSummaryDto,
   SignedContractHandling,
   UpdateApprovalPolicy,
 } from "@rentos/contracts";
-import { zonedDateString } from "@rentos/contracts";
+import { resolveReportRange, zonedDateString } from "@rentos/contracts";
 import { listAvailableStorageAssets, resolveBlackoutMonths, withOrgReadContext, type Prisma } from "@rentos/database";
 import {
   approvableChangeTypes,
   can,
+  canApproveChange,
   checkChangeDecision,
+  discountPercent,
   DEFAULT_APPROVAL_POLICY,
   resolveApprovalPolicy,
   selfApprovesOnRequest,
@@ -26,7 +33,7 @@ import {
 } from "@rentos/domain";
 
 import { AuditService } from "../audit/audit.service.js";
-import { BookingService, CANCELLABLE_STATUSES, START_DATE_CHANGEABLE_STATUSES } from "../booking/booking.service.js";
+import { BookingService, CANCELLABLE_STATUSES, PRICE_CHANGEABLE_STATUSES, START_DATE_CHANGEABLE_STATUSES } from "../booking/booking.service.js";
 import type { AuthenticatedUser } from "../common/types/express-request.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import type { ResolvedTenant } from "../tenancy/tenancy.service.js";
@@ -39,7 +46,52 @@ interface DateChangePayload {
   previousAssetId?: string | null;
 }
 
+/**
+ * PRD go-live 2 §15 — a PRICE_ADJUSTMENT request's payload: what was asked,
+ * and the figures it was asked against (frozen at request time, so the
+ * approver and the report see the discount as it was requested).
+ */
+interface PricePayload {
+  monthlyRate: number;
+  appliesTo: "WHOLE_TERM" | "FIRST_N_MONTHS";
+  months?: number;
+  adminFee?: number;
+  signedContract?: SignedContractHandling;
+  listPrice: number;
+  standardAdminFee: number | null;
+  termMonths: number | null;
+  discountPct: number;
+}
+
 const SELF_APPROVED_NOTE = "Disetujui otomatis — pembatalan oleh Super Admin (satu langkah).";
+const SELF_APPROVED_PRICE_NOTE = "Disetujui otomatis — harga khusus oleh Super Admin (satu langkah).";
+
+/** The figures a price request means: per month, over the term, and against the policy limit. */
+export function priceSummary(p: PricePayload, maxDiscountPct: number): PriceAdjustmentSummaryDto {
+  const months = p.appliesTo === "FIRST_N_MONTHS" ? (p.months ?? 0) : p.termMonths;
+  const atAgreedMonths = months === null ? null : p.termMonths === null ? months : Math.min(months, p.termMonths);
+  const totalAtList = p.termMonths === null ? null : p.listPrice * p.termMonths;
+  const totalAgreed = p.termMonths === null || atAgreedMonths === null ? null : p.monthlyRate * atAgreedMonths + p.listPrice * (p.termMonths - atAgreedMonths);
+  return {
+    listPrice: p.listPrice,
+    agreedPrice: p.monthlyRate,
+    discountPerMonth: p.listPrice - p.monthlyRate,
+    discountPct: p.discountPct,
+    appliesTo: p.appliesTo,
+    months,
+    termMonths: p.termMonths,
+    totalAtList,
+    totalAgreed,
+    totalDiscount: totalAtList !== null && totalAgreed !== null ? totalAtList - totalAgreed : null,
+    standardAdminFee: p.standardAdminFee,
+    adminFee: p.adminFee ?? null,
+    aboveLimit: p.discountPct > maxDiscountPct,
+    maxDiscountPct,
+  };
+}
+
+const pricePayloadOf = (row: { type: string; payload: unknown }): PricePayload | null =>
+  row.type === "PRICE_ADJUSTMENT" ? (row.payload as unknown as PricePayload) : null;
 
 const isoDay = (d: Date | null | undefined): string | null => (d ? d.toISOString().slice(0, 10) : null);
 const dayToDate = (iso: string): Date => new Date(`${iso}T00:00:00.000Z`);
@@ -89,6 +141,11 @@ export class ChangeRequestsService {
     const plain = (p: ApprovalPolicy) => ({
       CANCEL: { roles: [...p.CANCEL.roles], scope: p.CANCEL.scope },
       CHANGE_START_DATE: { roles: [...p.CHANGE_START_DATE.roles], scope: p.CHANGE_START_DATE.scope },
+      PRICE_ADJUSTMENT: { roles: [...p.PRICE_ADJUSTMENT.roles], scope: p.PRICE_ADJUSTMENT.scope },
+      priceAdjustment: {
+        maxDiscountPct: p.priceAdjustment.maxDiscountPct,
+        aboveLimit: { roles: [...p.priceAdjustment.aboveLimit.roles], scope: p.priceAdjustment.aboveLimit.scope },
+      },
     });
     return { policy: plain(policy), defaults: plain(DEFAULT_APPROVAL_POLICY), canEdit: this.isSuperAdmin(user) };
   }
@@ -98,7 +155,14 @@ export class ChangeRequestsService {
     if (!this.isSuperAdmin(user)) throw new ForbiddenException("Hanya Super Admin yang dapat mengubah siapa yang menyetujui permintaan.");
     const org = await this.prisma.raw.organization.findUniqueOrThrow({ where: { id: tenant.organizationId }, select: { approvalPolicy: true } });
     const before = (org.approvalPolicy ?? {}) as Record<string, unknown>;
-    const next = { ...before, ...(body.CANCEL ? { CANCEL: body.CANCEL } : {}), ...(body.CHANGE_START_DATE ? { CHANGE_START_DATE: body.CHANGE_START_DATE } : {}) };
+    const beforePrice = (before.priceAdjustment && typeof before.priceAdjustment === "object" ? before.priceAdjustment : {}) as Record<string, unknown>;
+    const next = {
+      ...before,
+      ...(body.CANCEL ? { CANCEL: body.CANCEL } : {}),
+      ...(body.CHANGE_START_DATE ? { CHANGE_START_DATE: body.CHANGE_START_DATE } : {}),
+      ...(body.PRICE_ADJUSTMENT ? { PRICE_ADJUSTMENT: body.PRICE_ADJUSTMENT } : {}),
+      ...(body.priceAdjustment ? { priceAdjustment: { ...beforePrice, ...body.priceAdjustment } } : {}),
+    };
     await this.prisma.raw.organization.update({ where: { id: tenant.organizationId }, data: { approvalPolicy: next as Prisma.InputJsonValue } });
     await this.audit.record({
       tenantId: tenant.id,
@@ -116,12 +180,25 @@ export class ChangeRequestsService {
   async summary(user: AuthenticatedUser, tenant: ResolvedTenant): Promise<ChangeRequestSummaryDto> {
     const policy = await this.policyFor(tenant);
     const approvableTypes = approvableChangeTypes(user.roleAssignments, tenant.id, policy);
+    const otherTypes = approvableTypes.filter((t) => t !== "PRICE_ADJUSTMENT");
     const pendingForMe =
       approvableTypes.length === 0
         ? 0
-        : await this.prisma.runInTenantContext(tenant.id, (tx) =>
-            tx.changeRequest.count({ where: { status: "PENDING", type: { in: approvableTypes }, requestedByUserId: { not: user.id } } }),
-          );
+        : await this.prisma.runInTenantContext(tenant.id, async (tx) => {
+            const others = otherTypes.length
+              ? await tx.changeRequest.count({ where: { status: "PENDING", type: { in: otherTypes }, requestedByUserId: { not: user.id } } })
+              : 0;
+            if (!approvableTypes.includes("PRICE_ADJUSTMENT")) return others;
+            // A price request counts only when this user may decide it at its discount (§15.1).
+            const prices = await tx.changeRequest.findMany({
+              where: { status: "PENDING", type: "PRICE_ADJUSTMENT", requestedByUserId: { not: user.id } },
+              select: { payload: true },
+            });
+            const mine = prices.filter((r) =>
+              canApproveChange(user.roleAssignments, "PRICE_ADJUSTMENT", tenant.id, policy, { discountPct: (r.payload as unknown as PricePayload).discountPct }),
+            ).length;
+            return others + mine;
+          });
     return { pendingForMe, approvableTypes, canRequest: can(user.roleAssignments, "request_booking_change", tenant.id) };
   }
 
@@ -157,6 +234,36 @@ export class ChangeRequestsService {
       contractSigned: Boolean(booking.contracts[0]?.signedAt),
       pending: booking.changeRequests,
       cancelIsImmediate: selfApprovesOnRequest(user.roleAssignments, "CANCEL", tenant.id, policy),
+      ...this.priceOptions(user, tenant, policy, booking, pendingTypes.has("PRICE_ADJUSTMENT") ? alreadyPending : null),
+    };
+  }
+
+  private priceOptions(
+    user: AuthenticatedUser,
+    tenant: ResolvedTenant,
+    policy: ApprovalPolicy,
+    booking: { status: string; bookingModel: string; priceSnapshot: unknown },
+    pendingReason: string | null,
+  ) {
+    const snap = (booking.priceSnapshot ?? {}) as Record<string, unknown>;
+    const listPrice = Number(snap.listPrice ?? snap.basePrice ?? 0);
+    const agreed = typeof snap.overrideMonthlyRate === "number" ? snap.overrideMonthlyRate : null;
+    const mayRequest = can(user.roleAssignments, "create_booking", tenant.id);
+    const statusOk = PRICE_CHANGEABLE_STATUSES.includes(booking.status) && booking.bookingModel === "RECURRING_LEASE";
+    const blocked = !mayRequest
+      ? "Hanya staf yang dapat membuat booking yang dapat mengajukan harga khusus."
+      : !statusOk
+        ? `Booking berstatus ${booking.status} — harga tidak bisa disesuaikan lagi.`
+        : pendingReason;
+    return {
+      canAdjustPrice: !blocked,
+      adjustPriceBlockedReason: blocked,
+      listPrice,
+      standardAdminFee: typeof snap.adminFee === "number" ? snap.adminFee : null,
+      agreedPrice: agreed,
+      maxDiscountPct: policy.priceAdjustment.maxDiscountPct,
+      // Any super admin request approves itself, whatever the discount.
+      priceIsImmediate: selfApprovesOnRequest(user.roleAssignments, "PRICE_ADJUSTMENT", tenant.id, policy, { discountPct: 100 }),
     };
   }
 
@@ -240,9 +347,11 @@ export class ChangeRequestsService {
               type: r.type as ChangeRequestType,
               tenantId: tenant.id,
               policy,
+              discountPct: pricePayloadOf(r)?.discountPct,
             })
           : null;
       const b = r.booking;
+      const price = pricePayloadOf(r);
       return {
         id: r.id,
         bookingId: r.bookingId,
@@ -260,7 +369,9 @@ export class ChangeRequestsService {
                 previousAssetCode: p.previousAssetId ? (codeOf.get(p.previousAssetId) ?? null) : null,
                 signedContract: p.signedContract,
               }
-            : {},
+            : price
+              ? { price: priceSummary(price, policy.priceAdjustment.maxDiscountPct), signedContract: price.signedContract }
+              : {},
         requestedBy: person(r.requestedByUserId),
         requestedAt: r.requestedAt.toISOString(),
         decidedBy: r.decidedByUserId ? person(r.decidedByUserId) : null,
@@ -303,10 +414,18 @@ export class ChangeRequestsService {
     );
     if (!booking) throw new NotFoundException("Booking tidak ditemukan.");
 
-    let payload: DateChangePayload = {};
+    let payload: DateChangePayload | PricePayload = {};
     if (body.type === "CANCEL") {
       const blocker = await this.bookings.cancellationBlocker(tenant.id, booking.id);
       if (blocker) throw new ConflictException({ code: CANCELLABLE_STATUSES.includes(booking.status) ? "PAYMENT_EXISTS" : "NOT_CANCELLABLE", message: blocker });
+    } else if (body.type === "PRICE_ADJUSTMENT") {
+      // §15.1 — "who can request: anyone with create_booking".
+      if (!can(user.roleAssignments, "create_booking", tenant.id)) {
+        throw new ForbiddenException("Hanya staf yang dapat membuat booking yang dapat mengajukan harga khusus.");
+      }
+      const blocker = await this.bookings.priceChangeBlocker(tenant.id, booking.id);
+      if (blocker) throw new ConflictException({ code: "PRICE_NOT_CHANGEABLE", message: blocker });
+      payload = this.validPricePayload(booking, body.price);
     } else {
       const blocker = await this.bookings.startDateChangeBlocker(tenant.id, booking.id);
       if (blocker) throw new ConflictException({ code: START_DATE_CHANGEABLE_STATUSES.includes(booking.status) ? "START_DATE_BLOCKED" : "START_DATE_NOT_CHANGEABLE", message: blocker });
@@ -345,18 +464,56 @@ export class ChangeRequestsService {
       metadata: { bookingId: booking.id, type: body.type, reason: body.reason, payload },
     });
 
-    if (selfApprovesOnRequest(user.roleAssignments, body.type, tenant.id, policy)) {
+    const discountPct = body.type === "PRICE_ADJUSTMENT" ? (payload as PricePayload).discountPct : undefined;
+    if (selfApprovesOnRequest(user.roleAssignments, body.type, tenant.id, policy, { discountPct })) {
       try {
-        await this.approveAndExecute(user, tenant, created.id, SELF_APPROVED_NOTE, { selfApproved: true });
+        await this.approveAndExecute(user, tenant, created.id, body.type === "PRICE_ADJUSTMENT" ? SELF_APPROVED_PRICE_NOTE : SELF_APPROVED_NOTE, { selfApproved: true });
       } catch (err) {
-        // Nothing was cancelled: do not leave a pending request its author can never decide.
+        // Nothing changed: do not leave a pending request its author can never decide.
         await this.prisma.runInTenantContext(tenant.id, (tx) =>
-          tx.changeRequest.updateMany({ where: { id: created.id, status: "PENDING" }, data: { status: "WITHDRAWN", decisionNote: "Pembatalan satu langkah gagal — tidak ada yang berubah." } }),
+          tx.changeRequest.updateMany({ where: { id: created.id, status: "PENDING" }, data: { status: "WITHDRAWN", decisionNote: "Persetujuan satu langkah gagal — tidak ada yang berubah." } }),
         );
         throw err;
       }
     }
     return this.get(user, tenant, created.id);
+  }
+
+  /** §15.1 — a price request, checked and frozen against the booking's list price. */
+  private validPricePayload(
+    booking: { priceSnapshot: unknown; termMonths: number | null; contracts: Array<{ signedAt: Date | null }> },
+    input: PriceAdjustmentInput,
+  ): PricePayload {
+    const snap = (booking.priceSnapshot ?? {}) as Record<string, unknown>;
+    const listPrice = Number(snap.listPrice ?? snap.basePrice ?? 0);
+    if (!(listPrice > 0)) throw new BadRequestException("Booking ini tidak punya harga sewa bulanan — harga khusus tidak bisa diajukan.");
+    const standardAdminFee = typeof snap.adminFee === "number" ? snap.adminFee : null;
+    const currentRate = typeof snap.overrideMonthlyRate === "number" ? snap.overrideMonthlyRate : listPrice;
+    const currentAdmin = typeof snap.adminFeeOverride === "number" ? snap.adminFeeOverride : standardAdminFee;
+    if (input.monthlyRate === currentRate && (input.adminFee === undefined || input.adminFee === currentAdmin) && input.appliesTo === (snap.overrideAppliesTo ?? "WHOLE_TERM")) {
+      throw new BadRequestException("Harga yang diajukan sama dengan harga sekarang.");
+    }
+    if (input.appliesTo === "FIRST_N_MONTHS" && booking.termMonths && (input.months ?? 0) >= booking.termMonths) {
+      throw new BadRequestException(`Sewa ini ${booking.termMonths} bulan — untuk seluruh masa sewa pilih "seluruh masa sewa".`);
+    }
+    const signed = Boolean(booking.contracts[0]?.signedAt);
+    if (signed && !input.signedContract) {
+      throw new BadRequestException({
+        code: "SIGNED_CONTRACT_DECISION_REQUIRED",
+        message: "Kontrak sudah ditandatangani — pilih: tanda tangan ulang, atau konfirmasi ulang oleh staf.",
+      });
+    }
+    return {
+      monthlyRate: input.monthlyRate,
+      appliesTo: input.appliesTo,
+      ...(input.appliesTo === "FIRST_N_MONTHS" ? { months: input.months } : {}),
+      ...(input.adminFee !== undefined ? { adminFee: input.adminFee } : {}),
+      ...(signed && input.signedContract ? { signedContract: input.signedContract } : {}),
+      listPrice,
+      standardAdminFee,
+      termMonths: booking.termMonths,
+      discountPct: discountPercent(listPrice, input.monthlyRate),
+    };
   }
 
   /** The parts of a date-change request that can be checked without touching anything. */
@@ -400,7 +557,7 @@ export class ChangeRequestsService {
     if (!row) throw new NotFoundException("Permintaan tidak ditemukan.");
     if (row.requestedByUserId !== user.id) throw new ForbiddenException("Hanya pengaju yang dapat mengubah permintaannya.");
     if (row.status !== "PENDING") throw new ConflictException(`Permintaan sudah ${row.status} — tidak bisa diubah lagi.`);
-    if (row.type !== "CHANGE_START_DATE") throw new BadRequestException("Hanya permintaan ubah tanggal yang bisa diubah; tarik permintaan pembatalan dan ajukan lagi.");
+    if (row.type !== "CHANGE_START_DATE") throw new BadRequestException("Hanya permintaan ubah tanggal yang bisa diubah; tarik permintaan ini dan ajukan lagi.");
     const before = (row.payload ?? {}) as DateChangePayload;
     const next = await this.validDatePayload(tenant, row.booking, {
       newStartDate: body.newStartDate ?? before.newStartDate!,
@@ -443,14 +600,20 @@ export class ChangeRequestsService {
       type: row.type as ChangeRequestType,
       tenantId: tenant.id,
       policy,
+      discountPct: pricePayloadOf(row)?.discountPct,
     });
     if (!check.allowed) {
+      const price = pricePayloadOf(row);
       const message =
         check.denial === "SELF_DECISION"
           ? "Anda tidak dapat memutuskan permintaan Anda sendiri — harus orang lain yang menyetujui."
           : row.type === "CANCEL"
             ? "Anda tidak berwenang menyetujui pembatalan booking ini."
-            : "Anda tidak berwenang menyetujui perubahan tanggal booking ini.";
+            : price
+              ? price.discountPct > policy.priceAdjustment.maxDiscountPct
+                ? `Potongan ${price.discountPct}% di atas batas ${policy.priceAdjustment.maxDiscountPct}% — harus disetujui Super Admin.`
+                : "Anda tidak berwenang menyetujui harga khusus."
+              : "Anda tidak berwenang menyetujui perubahan tanggal booking ini.";
       // Audited: a refused decision is exactly what the trail is for.
       await this.audit.record({ tenantId: tenant.id, actorUserId: user.id, action: "CHANGE_REQUEST_DECISION_DENIED", entityType: "ChangeRequest", entityId: id, metadata: { denial: check.denial, decision: body.decision } });
       throw new ForbiddenException({ code: check.denial, message });
@@ -462,6 +625,24 @@ export class ChangeRequestsService {
       );
       if (updated.count === 0) throw new ConflictException({ code: "REQUEST_NOT_PENDING", message: "Permintaan baru saja diputuskan orang lain." });
       await this.audit.record({ tenantId: tenant.id, actorUserId: user.id, action: "CHANGE_REQUEST_REJECTED", entityType: "ChangeRequest", entityId: id, metadata: { bookingId: row.bookingId, type: row.type, note: body.note ?? null } });
+      if (row.type === "PRICE_ADJUSTMENT") {
+        // §15.1 — the list price stays; the requester sees why on the booking's timeline and on Permintaan.
+        await this.prisma.runInTenantContext(tenant.id, async (tx) => {
+          const b = await tx.booking.findUniqueOrThrow({ where: { id: row.bookingId }, select: { status: true } });
+          await tx.bookingEvent.create({
+            data: {
+              tenantId: tenant.id,
+              bookingId: row.bookingId,
+              fromStatus: b.status,
+              toStatus: b.status,
+              actorType: "USER",
+              actorId: user.id,
+              reason: `Harga khusus ditolak — harga normal tetap berlaku: ${body.note ?? ""}`.trim(),
+              metadata: { changeRequestId: id, requestedByUserId: row.requestedByUserId },
+            },
+          });
+        });
+      }
       return this.get(user, tenant, id);
     }
 
@@ -487,6 +668,17 @@ export class ChangeRequestsService {
       if (row.type === "CANCEL") {
         const booking = await this.bookings.cancelBooking(tenant, row.bookingId, user.id, row.reason, id);
         result = { bookingStatus: booking.status };
+      } else if (row.type === "PRICE_ADJUSTMENT") {
+        const p = row.payload as unknown as PricePayload;
+        result = (await this.bookings.adjustPrice(tenant, row.bookingId, user.id, {
+          monthlyRate: p.monthlyRate,
+          appliesTo: p.appliesTo,
+          months: p.months,
+          adminFee: p.adminFee,
+          signedContract: p.signedContract,
+          reason: row.reason,
+          changeRequestId: id,
+        })) as unknown as Record<string, unknown>;
       } else {
         const p = (row.payload ?? {}) as DateChangePayload;
         if (!p.newStartDate) throw new BadRequestException("Permintaan ini tidak memuat tanggal baru.");
@@ -527,9 +719,80 @@ export class ChangeRequestsService {
         requestedByUserId: row.requestedByUserId,
         note,
         // The one documented exception to "the decider is never the requester".
-        ...(opts.selfApproved ? { selfApproved: true, basis: "Super Admin one-step cancellation (PRD go-live 2 §4.1)" } : {}),
+        ...(opts.selfApproved
+          ? {
+              selfApproved: true,
+              basis: row.type === "PRICE_ADJUSTMENT" ? "Super Admin one-step price adjustment (PRD go-live 2 §15.1)" : "Super Admin one-step cancellation (PRD go-live 2 §4.1)",
+            }
+          : {}),
         result,
       },
     });
+  }
+
+  // ------------------------------------------------------------ §15.4 report
+
+  /** For `{branchCode}_…csv` file names (tenants sit outside RLS). */
+  async branchForFilename(tenant: ResolvedTenant): Promise<{ branchCode: string | null; slug: string }> {
+    const t = await this.prisma.raw.tenant.findUniqueOrThrow({ where: { id: tenant.id }, select: { branchCode: true, slug: true } });
+    return t;
+  }
+
+  /**
+   * "Harga khusus / Price adjustments": every price request in the range
+   * (by request date, branch timezone), with the figures it was asked at and
+   * who decided it. The discount total counts APPROVED requests only.
+   */
+  async priceAdjustments(tenant: ResolvedTenant, query: PriceAdjustmentListQuery): Promise<PriceAdjustmentListDto> {
+    const policy = await this.policyFor(tenant);
+    const range = query.from && query.to ? resolveReportRange({ from: query.from, to: query.to }, tenant.timezone || "Asia/Jakarta") : null;
+    const rows = await this.prisma.runInTenantContext(tenant.id, (tx) =>
+      tx.changeRequest.findMany({
+        where: {
+          type: "PRICE_ADJUSTMENT",
+          ...(query.status !== "ALL" ? { status: query.status } : {}),
+          ...(query.requestedBy ? { requestedByUserId: query.requestedBy } : {}),
+          ...(query.decidedBy ? { decidedByUserId: query.decidedBy } : {}),
+          ...(range ? { requestedAt: { gte: range.start, lt: range.endExclusive } } : {}),
+        },
+        include: REQUEST_INCLUDE,
+        orderBy: { requestedAt: "desc" },
+        take: 2000,
+      }),
+    );
+    const userIds = [...new Set(rows.flatMap((r) => [r.requestedByUserId, r.decidedByUserId]).filter((x): x is string => Boolean(x)))];
+    const users = userIds.length
+      ? await withOrgReadContext(this.prisma.raw, tenant.organizationId, (tx) => tx.user.findMany({ where: { id: { in: userIds } }, select: { id: true, displayName: true, email: true } }))
+      : [];
+    const nameOf = new Map(users.map((u) => [u.id, u.displayName || u.email]));
+    const person = (id: string) => ({ id, name: nameOf.get(id) ?? "—" });
+    const out: PriceAdjustmentRowDto[] = rows.map((r) => ({
+      id: r.id,
+      status: r.status,
+      requestedAt: r.requestedAt.toISOString(),
+      decidedAt: r.decidedAt?.toISOString() ?? null,
+      requestedBy: person(r.requestedByUserId),
+      decidedBy: r.decidedByUserId ? person(r.decidedByUserId) : null,
+      reason: r.reason,
+      decisionNote: r.decisionNote,
+      bookingId: r.bookingId,
+      customerName: r.booking.customer.fullName ?? r.booking.customer.companyName ?? "—",
+      customerNumber: r.booking.customer.customerNumber,
+      assetCode: r.booking.asset?.code ?? null,
+      contractNumber: r.booking.contracts[0]?.contractNumber ?? null,
+      price: priceSummary(r.payload as unknown as PricePayload, policy.priceAdjustment.maxDiscountPct),
+    }));
+    const approved = out.filter((r) => r.status === "APPROVED");
+    return {
+      from: range?.from ?? null,
+      to: range?.to ?? null,
+      rows: out,
+      people: userIds.map(person).sort((a, b) => a.name.localeCompare(b.name)),
+      totals: {
+        count: out.length,
+        approved: approved.length,
+        approvedDiscount: approved.reduce((n, r) => n + (r.price.totalDiscount ?? r.price.discountPerMonth), 0),
+      },
+    };
   }
 }

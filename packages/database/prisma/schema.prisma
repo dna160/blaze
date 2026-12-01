@@ -240,6 +240,8 @@ enum SwapRequestStatus {
 enum ChangeRequestType {
   CANCEL
   CHANGE_START_DATE
+  /// PRD go-live 2 §15 — a negotiated monthly rate (and optionally admin fee).
+  PRICE_ADJUSTMENT
 }
 
 enum ChangeRequestStatus {

@@ -10,8 +10,10 @@ import {
   findAvailableStorageAsset,
   generateTermPaymentSchedule,
   listAvailableStorageAssets,
+  negotiatedPrice,
   newContractFields,
   recordDepositHeldEntries,
+  reissueTermScheduleSlots,
   recordInvoiceVoidedEntries,
   resolveBlackoutMonths,
   resolveInvoiceLeadDays,
@@ -58,6 +60,33 @@ export const START_DATE_CHANGEABLE_STATUSES: readonly string[] = ["PENDING_APPRO
 /** Statuses from which a booking can still be closed (the FSM's REJECT). ACTIVE leases end through notice or term end. */
 export const CANCELLABLE_STATUSES: readonly string[] = ["WAITLISTED", "PENDING_APPROVAL", "APPROVED"];
 
+/** PRD go-live 2 §15 — a price can be negotiated until the rental is over (paid invoices are never rewritten). */
+export const PRICE_CHANGEABLE_STATUSES: readonly string[] = ["PENDING_APPROVAL", "NEEDS_INFO", "APPROVED", "ACTIVE", "RENEWING", "SUSPENDED", "NOTICE_GIVEN"];
+
+/** §15.1 — what blocks contract and proforma generation while a price request is pending. */
+export const PRICE_UNDER_REVIEW_MESSAGE = "Harga sedang ditinjau / Price under review";
+
+export interface AdjustPriceParams {
+  monthlyRate: number;
+  appliesTo: "WHOLE_TERM" | "FIRST_N_MONTHS";
+  months?: number;
+  adminFee?: number;
+  signedContract?: SignedContractHandling;
+  reason: string;
+  changeRequestId: string;
+}
+
+export interface AdjustPriceResult {
+  bookingId: string;
+  listPrice: number;
+  agreedPrice: number;
+  appliesTo: "WHOLE_TERM" | "FIRST_N_MONTHS";
+  months: number | null;
+  voidedInvoices: Array<{ id: string; invoiceNumber: string; status: string; totalAmount: string }>;
+  issuedInvoices: Array<{ id: string; invoiceNumber: string; status: string; totalAmount: string; periodStart: string | null; periodEnd: string | null; dueDate: string }>;
+  contract: { id: string; contractNumber: string | null; version: number; signed: "NOT_SIGNED" | "RESIGN_REQUIRED" | "RECONFIRM_REQUIRED" } | null;
+}
+
 /** §4.2 — the message staff see when money has moved (the refund options are P1). */
 export const PAYMENT_BLOCKS_CHANGE_MESSAGE = "Ada pembayaran — proses refund manual dulu";
 
@@ -85,6 +114,22 @@ export interface ChangeStartDateResult {
 }
 
 const isoDay = (d: Date | null | undefined): string | null => (d ? d.toISOString().slice(0, 10) : null);
+
+/** The catalogue price, plus the parent's negotiated price when an extension inherits it (§15.2.6). */
+function inheritedPriceSnapshot(catalogue: unknown, inherited: Record<string, unknown> | null): unknown {
+  if (!inherited) return catalogue;
+  const base = (catalogue ?? {}) as Record<string, unknown>;
+  return {
+    ...base,
+    listPrice: base.basePrice,
+    overrideMonthlyRate: inherited.overrideMonthlyRate,
+    overrideAppliesTo: "WHOLE_TERM",
+    ...(inherited.adminFeeOverride !== undefined ? { adminFeeOverride: inherited.adminFeeOverride } : {}),
+    ...(inherited.depositFromAgreedRate ? { depositFromAgreedRate: true } : {}),
+    priceAdjustmentId: inherited.priceAdjustmentId,
+    inheritedFromExtension: true,
+  };
+}
 
 /** Pipeline columns the workbench shows (PRD v2 §5.1) — everything before activation. */
 const PIPELINE_STATUSES = ["WAITLISTED", "PENDING_APPROVAL", "NEEDS_INFO", "APPROVED"] as const;
@@ -174,10 +219,14 @@ export class BookingService {
       if (!location) throw new NotFoundException("Location not found.");
 
       let preferredAssetId: string | undefined;
+      let inheritedPrice: Record<string, unknown> | null = null;
       if (input.extendsBookingId) {
         const parent = await tx.booking.findUnique({ where: { id: input.extendsBookingId } });
         if (!parent || parent.customerId !== customer.id) throw new BadRequestException("The booking being extended was not found.");
         preferredAssetId = parent.assetId ?? undefined;
+        // PRD go-live 2 §15.2.6 — an extension keeps the agreed rate, unless it was for the first months only.
+        const n = negotiatedPrice(parent.priceSnapshot);
+        if (n && n.overrideAppliesTo !== "FIRST_N_MONTHS" && parent.assetTypeId === assetType.id) inheritedPrice = n as unknown as Record<string, unknown>;
       }
 
       const assetId = await findAvailableStorageAsset(
@@ -200,7 +249,7 @@ export class BookingService {
         endDate,
         termMonths,
         extendsBookingId: input.extendsBookingId,
-        priceSnapshot: assetType.pricing as Prisma.InputJsonValue,
+        priceSnapshot: inheritedPriceSnapshot(assetType.pricing, inheritedPrice) as Prisma.InputJsonValue,
       };
 
       if (!assetId) {
@@ -728,6 +777,9 @@ export class BookingService {
         throw new ConflictException("KYC is not verified yet — the contract can be generated once the customer's documents are approved.");
       }
       if (booking.invoices.length > 0) throw new ConflictException("This booking already has its payment schedule.");
+      // PRD go-live 2 §15.1 — not while a negotiated price is waiting for its approver.
+      const pricePending = await tx.changeRequest.findFirst({ where: { bookingId, type: "PRICE_ADJUSTMENT", status: "PENDING" }, select: { id: true } });
+      if (pricePending) throw new ConflictException({ code: "PRICE_UNDER_REVIEW", message: PRICE_UNDER_REVIEW_MESSAGE });
 
       const contract =
         (await tx.contract.findFirst({ where: { bookingId }, orderBy: { createdAt: "desc" } })) ??
@@ -1113,6 +1165,243 @@ export class BookingService {
   }
 
   /**
+   * A new version of the same agreement (same number) after its dates or its
+   * price changed (PRD go-live 2 §4.3 step 4, §15.2.4). The superseded version
+   * is listed in `previousVersions`. A signed contract: RESIGN clears the
+   * signature, RECONFIRM keeps it and asks staff to confirm again. An offline
+   * contract still to be signed gets a fresh signing window.
+   */
+  private async bumpContractVersion(
+    tx: Prisma.TransactionClient,
+    tenant: ResolvedTenant,
+    contract: Prisma.ContractGetPayload<object>,
+    opts: { reason: string; startDateIso: string; signedContract?: SignedContractHandling },
+  ): Promise<ChangeStartDateResult["contract"]> {
+    const contractSigned = Boolean(contract.signedAt);
+    const previous = Array.isArray(contract.previousVersions) ? (contract.previousVersions as Prisma.JsonArray) : [];
+    const archived = {
+      version: contract.version,
+      replacedAt: new Date().toISOString(),
+      reason: opts.reason,
+      startDate: opts.startDateIso,
+      unsignedDocumentUrl: contract.unsignedDocumentUrl,
+      documentUrl: contract.documentUrl,
+      signedAt: contract.signedAt?.toISOString() ?? null,
+      signedByName: contract.signedByName,
+      confirmedAt: contract.confirmedAt?.toISOString() ?? null,
+    };
+    const resign = contractSigned && opts.signedContract === "RESIGN";
+    const reconfirm = contractSigned && opts.signedContract === "RECONFIRM";
+    await tx.contract.update({
+      where: { id: contract.id },
+      data: {
+        version: contract.version + 1,
+        previousVersions: [...previous, archived] as Prisma.InputJsonValue,
+        ...(resign
+          ? {
+              // The customer signs the new version: the old signature does not carry over.
+              signedAt: null,
+              signedByName: null,
+              signatureImageKey: null,
+              signatureIp: null,
+              signatureUserAgent: null,
+              esignStatus: null,
+              esignEnvelopeId: null,
+              documentUrl: null,
+              confirmedAt: null,
+              confirmedByUserId: null,
+            }
+          : {}),
+        // The signature stands; staff confirm the changed agreement again.
+        ...(reconfirm ? { confirmedAt: null, confirmedByUserId: null } : {}),
+        // Owner, 2026-11-23: an offline contract that still has to be signed gets a
+        // fresh signing window from the moment the change is approved.
+        ...(contract.signMethod === "OFFLINE" && (!contractSigned || resign)
+          ? { signDeadlineAt: new Date(Date.now() + resolveOfflineSignDays(tenant.featureFlags) * 86_400_000) }
+          : {}),
+      },
+    });
+    return {
+      id: contract.id,
+      contractNumber: contract.contractNumber,
+      version: contract.version + 1,
+      signed: resign ? "RESIGN_REQUIRED" : reconfirm ? "RECONFIRM_REQUIRED" : "NOT_SIGNED",
+    };
+  }
+
+  /** After a change: re-render the contract (its previous files kept aside) and the new proforma's PDF. */
+  private async refreshChangedDocuments(
+    tenantId: string,
+    contract: ChangeStartDateResult["contract"],
+    proforma: { id: string } | null,
+  ) {
+    if (contract) {
+      // regenerateContract writes to the same storage keys, so the superseded
+      // version's files are copied aside first — the signed one above all.
+      await this.archiveContractVersionFiles(tenantId, contract.id, contract.version - 1);
+      await this.documents.regenerateContract(tenantId, contract.id);
+    }
+    if (proforma) {
+      const proformaKey = await this.documents.store(`invoices/${tenantId}/${proforma.id}/proforma.pdf`, await this.documents.invoicePdf(tenantId, proforma.id));
+      await this.prisma.runInTenantContext(tenantId, (tx) => tx.invoice.update({ where: { id: proforma.id }, data: { documentUrl: proformaKey } }));
+    }
+  }
+
+  // ------------------------------------------------------------------ §15 price
+
+  /** Why this booking's price cannot be changed now, or null (PRD go-live 2 §15). */
+  async priceChangeBlocker(tenantId: string, bookingId: string): Promise<string | null> {
+    return this.prisma.runInTenantContext(tenantId, async (tx) => {
+      const booking = await tx.booking.findUnique({ where: { id: bookingId }, select: { status: true, bookingModel: true } });
+      if (!booking) throw new NotFoundException("Booking not found.");
+      return PRICE_CHANGEABLE_STATUSES.includes(booking.status) && booking.bookingModel === "RECURRING_LEASE"
+        ? null
+        : `Booking berstatus ${booking.status} — harga hanya bisa disesuaikan untuk sewa yang belum selesai.`;
+    });
+  }
+
+  /**
+   * PRD go-live 2 §15.2 — what an approved PRICE_ADJUSTMENT does.
+   *
+   *  1. The agreed price is written into `Booking.priceSnapshot` (the list
+   *     rate stays as `basePrice`/`listPrice`, for reporting); every invoice
+   *     generated from now on bills it (toPricingConfig honours it).
+   *  2. No schedule yet (before the contract): nothing else — generation uses it.
+   *  3. Unpaid issued/scheduled invoices are voided ("Harga disesuaikan") and
+   *     their slots re-issued at the agreed price: an issued one with a real
+   *     number in the same series, a scheduled one as scheduled. Paid invoices
+   *     are never rewritten (a difference on them is a credit note, P1).
+   *  4. A generated contract gets a new version, as a date change does.
+   */
+  async adjustPrice(tenant: ResolvedTenant, bookingId: string, actorUserId: string, params: AdjustPriceParams): Promise<AdjustPriceResult> {
+    const leadDays = resolveInvoiceLeadDays(tenant.featureFlags);
+    const depositNegotiable = tenant.featureFlags.depositNegotiable === true;
+    const outcome = await this.prisma.runInTenantContext(tenant.id, async (tx) => {
+      const booking = await tx.booking.findUnique({ where: { id: bookingId }, include: { customer: true, asset: true } });
+      if (!booking) throw new NotFoundException("Booking not found.");
+      if (!PRICE_CHANGEABLE_STATUSES.includes(booking.status) || booking.bookingModel !== "RECURRING_LEASE") {
+        throw new ConflictException({ code: "PRICE_NOT_CHANGEABLE", message: `Booking berstatus ${booking.status} — harga tidak bisa disesuaikan lagi.` });
+      }
+      const contract = await tx.contract.findFirst({ where: { bookingId }, orderBy: { createdAt: "desc" } });
+      const contractGenerated = Boolean(contract && (booking.contractGeneratedAt || contract.unsignedDocumentUrl || contract.documentUrl));
+      if (contract?.signedAt && !params.signedContract) {
+        throw new BadRequestException({
+          code: "SIGNED_CONTRACT_DECISION_REQUIRED",
+          message: "Kontrak sudah ditandatangani — pilih: tanda tangan ulang, atau konfirmasi ulang oleh staf.",
+        });
+      }
+
+      // 1. The price.
+      const before = (booking.priceSnapshot ?? {}) as Record<string, unknown>;
+      const listPrice = Number(before.listPrice ?? before.basePrice ?? 0);
+      const snapshot: Record<string, unknown> = {
+        ...before,
+        listPrice,
+        overrideMonthlyRate: params.monthlyRate,
+        overrideAppliesTo: params.appliesTo,
+        overrideMonths: params.appliesTo === "FIRST_N_MONTHS" ? params.months : undefined,
+        adminFeeOverride: params.adminFee,
+        priceAdjustmentId: params.changeRequestId,
+        depositFromAgreedRate: depositNegotiable || undefined,
+      };
+      for (const k of Object.keys(snapshot)) if (snapshot[k] === undefined) delete snapshot[k];
+      const updated = await tx.booking.update({ where: { id: bookingId }, data: { priceSnapshot: snapshot as Prisma.InputJsonValue } });
+
+      // 3. Unpaid invoices of the schedule, re-issued at the agreed price.
+      const voidReason = `Harga disesuaikan: ${params.reason}`;
+      const unpaid = await tx.invoice.findMany({
+        where: { bookingId, status: { in: ["SCHEDULED", "ISSUED", "OVERDUE"] }, payments: { none: { status: { in: ["SUCCEEDED", "PENDING"] } } } },
+        orderBy: { scheduleIndex: "asc" },
+      });
+      let reissued: Awaited<ReturnType<typeof reissueTermScheduleSlots>> = [];
+      if (unpaid.length > 0 && booking.termMonths) {
+        const slots = unpaid
+          .filter((i) => i.scheduleIndex !== null)
+          .map((i) => ({ scheduleIndex: i.scheduleIndex!, issued: i.status !== "SCHEDULED", dueDate: i.dueDate }));
+        for (const invoice of unpaid.filter((i) => i.scheduleIndex !== null)) await this.voidUnpaidInvoice(tx, tenant.id, invoice, actorUserId, voidReason);
+        reissued = await reissueTermScheduleSlots(
+          tx,
+          tenant.id,
+          tenant.slug,
+          tenant.isPkp,
+          {
+            id: updated.id,
+            bookingModel: updated.bookingModel,
+            customerId: updated.customerId,
+            startDate: updated.startDate,
+            endDate: updated.endDate,
+            anchorDay: updated.anchorDay,
+            rateTier: updated.rateTier,
+            termMonths: booking.termMonths,
+            priceSnapshot: updated.priceSnapshot,
+          },
+          slots,
+          { leadDays },
+        );
+        const replacement = new Map(reissued.map((r) => [r.scheduleIndex, r.id] as const));
+        for (const old of unpaid) {
+          const by = replacement.get(old.scheduleIndex);
+          if (by) await tx.invoice.update({ where: { id: old.id }, data: { supersededByInvoiceId: by } });
+        }
+      }
+
+      // 4. The contract carries the agreed rate: a new version.
+      const contractOutcome =
+        contract && contractGenerated
+          ? await this.bumpContractVersion(tx, tenant, contract, { reason: voidReason, startDateIso: isoDay(booking.startDate)!, signedContract: params.signedContract })
+          : null;
+
+      await tx.bookingEvent.create({
+        data: {
+          tenantId: tenant.id,
+          bookingId,
+          fromStatus: booking.status,
+          toStatus: booking.status,
+          actorType: "USER",
+          actorId: actorUserId,
+          reason: `Harga disesuaikan: Rp ${listPrice.toLocaleString("id-ID")} -> Rp ${params.monthlyRate.toLocaleString("id-ID")}/bulan${
+            params.appliesTo === "FIRST_N_MONTHS" ? ` (${params.months} bulan pertama)` : ""
+          }: ${params.reason}`,
+          metadata: { changeRequestId: params.changeRequestId, listPrice, agreedPrice: params.monthlyRate, appliesTo: params.appliesTo, months: params.months ?? null },
+        },
+      });
+
+      const row = (i: { id: string; invoiceNumber: string; status: string; totalAmount: Prisma.Decimal; periodStart: Date | null; periodEnd: Date | null; dueDate: Date }) => ({
+        id: i.id,
+        invoiceNumber: i.invoiceNumber,
+        status: i.status,
+        totalAmount: i.totalAmount.toString(),
+        periodStart: isoDay(i.periodStart),
+        periodEnd: isoDay(i.periodEnd),
+        dueDate: isoDay(i.dueDate)!,
+      });
+      const result: AdjustPriceResult = {
+        bookingId,
+        listPrice,
+        agreedPrice: params.monthlyRate,
+        appliesTo: params.appliesTo,
+        months: params.months ?? null,
+        voidedInvoices: unpaid.filter((i) => i.scheduleIndex !== null).map((i) => ({ id: i.id, invoiceNumber: i.invoiceNumber, status: i.status, totalAmount: i.totalAmount.toString() })),
+        issuedInvoices: reissued.map(row),
+        contract: contractOutcome,
+      };
+      const proforma = reissued.find((r) => r.scheduleIndex === 0 && r.status !== "SCHEDULED") ?? null;
+      return { result, proforma };
+    });
+
+    await this.refreshChangedDocuments(tenant.id, outcome.result.contract, outcome.proforma);
+    await this.audit.record({
+      tenantId: tenant.id,
+      actorUserId,
+      action: "BOOKING_PRICE_ADJUSTED",
+      entityType: "Booking",
+      entityId: bookingId,
+      metadata: { ...outcome.result, reason: params.reason, changeRequestId: params.changeRequestId },
+    });
+    return outcome.result;
+  }
+
+  /**
    * PRD go-live 2 §4.3 — move a booking's start (check-in) date. Called by
    * ChangeRequestService once the request is approved.
    *
@@ -1224,58 +1513,10 @@ export class BookingService {
       }
 
       // 4. The contract: a new version of the same agreement (same number).
-      let contractOutcome: ChangeStartDateResult["contract"] = null;
-      if (contract && contractGenerated) {
-        const previous = Array.isArray(contract.previousVersions) ? (contract.previousVersions as Prisma.JsonArray) : [];
-        const archived = {
-          version: contract.version,
-          replacedAt: new Date().toISOString(),
-          reason: voidReason,
-          startDate: previousStartIso,
-          unsignedDocumentUrl: contract.unsignedDocumentUrl,
-          documentUrl: contract.documentUrl,
-          signedAt: contract.signedAt?.toISOString() ?? null,
-          signedByName: contract.signedByName,
-          confirmedAt: contract.confirmedAt?.toISOString() ?? null,
-        };
-        const resign = contractSigned && params.signedContract === "RESIGN";
-        const reconfirm = contractSigned && params.signedContract === "RECONFIRM";
-        await tx.contract.update({
-          where: { id: contract.id },
-          data: {
-            version: contract.version + 1,
-            previousVersions: [...previous, archived] as Prisma.InputJsonValue,
-            ...(resign
-              ? {
-                  // The customer signs the new version: the old signature does not carry over.
-                  signedAt: null,
-                  signedByName: null,
-                  signatureImageKey: null,
-                  signatureIp: null,
-                  signatureUserAgent: null,
-                  esignStatus: null,
-                  esignEnvelopeId: null,
-                  documentUrl: null,
-                  confirmedAt: null,
-                  confirmedByUserId: null,
-                }
-              : {}),
-            // The signature stands; staff confirm the re-dated agreement again.
-            ...(reconfirm ? { confirmedAt: null, confirmedByUserId: null } : {}),
-            // Owner, 2026-11-23: an offline contract that still has to be signed gets a
-            // fresh signing window from the moment the new dates are approved.
-            ...(contract.signMethod === "OFFLINE" && (!contractSigned || resign)
-              ? { signDeadlineAt: new Date(Date.now() + resolveOfflineSignDays(tenant.featureFlags) * 86_400_000) }
-              : {}),
-          },
-        });
-        contractOutcome = {
-          id: contract.id,
-          contractNumber: contract.contractNumber,
-          version: contract.version + 1,
-          signed: resign ? "RESIGN_REQUIRED" : reconfirm ? "RECONFIRM_REQUIRED" : "NOT_SIGNED",
-        };
-      }
+      const contractOutcome: ChangeStartDateResult["contract"] =
+        contract && contractGenerated
+          ? await this.bumpContractVersion(tx, tenant, contract, { reason: voidReason, startDateIso: previousStartIso, signedContract: params.signedContract })
+          : null;
 
       await tx.bookingEvent.create({
         data: {
@@ -1315,19 +1556,7 @@ export class BookingService {
     });
 
     // PDFs are rendered outside the DB transaction (I/O to storage), as in generateContractAndProforma.
-    if (outcome.result.contract) {
-      // regenerateContract writes to the same storage keys, so the superseded
-      // version's files are copied aside first — the signed one above all.
-      await this.archiveContractVersionFiles(tenant.id, outcome.result.contract.id, outcome.result.contract.version - 1);
-      await this.documents.regenerateContract(tenant.id, outcome.result.contract.id);
-    }
-    if (outcome.proforma) {
-      const proformaKey = await this.documents.store(
-        `invoices/${tenant.id}/${outcome.proforma.id}/proforma.pdf`,
-        await this.documents.invoicePdf(tenant.id, outcome.proforma.id),
-      );
-      await this.prisma.runInTenantContext(tenant.id, (tx) => tx.invoice.update({ where: { id: outcome.proforma!.id }, data: { documentUrl: proformaKey } }));
-    }
+    await this.refreshChangedDocuments(tenant.id, outcome.result.contract, outcome.proforma);
 
     const signed = outcome.result.contract?.signed;
     const next = outcome.proforma

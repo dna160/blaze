@@ -31,7 +31,8 @@ export type ConsoleCapability =
   | "fire_waitlist"
   | "read_messages"
   | "request_booking_change"
-  | "upload_kyc_on_behalf";
+  | "upload_kyc_on_behalf"
+  | "approve_price";
 
 export const CONSOLE_CAPABILITY_MATRIX: Readonly<Record<ConsoleBaseRole, readonly ConsoleCapability[]>> = {
   ADMIN: [
@@ -50,19 +51,20 @@ export const CONSOLE_CAPABILITY_MATRIX: Readonly<Record<ConsoleBaseRole, readonl
     "read_messages",
     "request_booking_change",
     "upload_kyc_on_behalf",
+    "approve_price",
   ],
-  FINANCE: ["record_payment", "verify_payment", "approve_deposit_refund", "run_reports"],
+  FINANCE: ["record_payment", "verify_payment", "approve_deposit_refund", "run_reports", "approve_price"],
   SUPERVISOR: [
     "approve_booking",
     "create_booking",
     "record_payment",
     "void_invoice",
     "backdate",
-    "price_override",
     "fire_waitlist",
     "read_messages",
     "request_booking_change",
     "upload_kyc_on_behalf",
+    "approve_price",
   ],
   STAFF: ["create_booking", "record_payment", "read_messages", "request_booking_change", "upload_kyc_on_behalf"],
 };

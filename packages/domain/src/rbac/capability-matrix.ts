@@ -33,7 +33,9 @@ export type Capability =
   | "request_booking_change"
   // PRD go-live 2 §5.1 — upload a walk-in customer's KYC documents for them.
   // Verifying still needs approve_booking.
-  | "upload_kyc_on_behalf";
+  | "upload_kyc_on_behalf"
+  // PRD go-live 2 §15.1 — approve a negotiated price (within the policy's discount limit).
+  | "approve_price";
 
 export const ALL_CAPABILITIES: readonly Capability[] = [
   "approve_booking",
@@ -51,6 +53,7 @@ export const ALL_CAPABILITIES: readonly Capability[] = [
   "read_messages",
   "request_booking_change",
   "upload_kyc_on_behalf",
+  "approve_price",
 ];
 
 /**
@@ -76,6 +79,7 @@ export const CAPABILITY_MATRIX: Readonly<Record<BaseRole, ReadonlySet<Capability
     "read_messages",
     "request_booking_change",
     "upload_kyc_on_behalf",
+    "approve_price",
   ]),
   FINANCE: new Set<Capability>([
     // Finance records and verifies payments and approves deposit refunds, and
@@ -84,6 +88,8 @@ export const CAPABILITY_MATRIX: Readonly<Record<BaseRole, ReadonlySet<Capability
     "verify_payment",
     "approve_deposit_refund",
     "run_reports",
+    // §15.1 — approves a negotiated price within the discount limit (cannot request one: no create_booking).
+    "approve_price",
   ]),
   SUPERVISOR: new Set<Capability>([
     // The on-site branch operator. Everything operational EXCEPT verifying
@@ -94,13 +100,15 @@ export const CAPABILITY_MATRIX: Readonly<Record<BaseRole, ReadonlySet<Capability
     "record_payment",
     "void_invoice",
     "backdate",
-    "price_override",
+    // No price_override (PRD go-live 2 §15.1): a supervisor changes a price
+    // only through a PRICE_ADJUSTMENT request, never directly.
     // No run_reports (PRD go-live 2 §6.2): City Storage's supervisors do not
     // see the Finance reports. They still read invoices and deposits.
     "fire_waitlist",
     "read_messages",
     "request_booking_change",
     "upload_kyc_on_behalf",
+    "approve_price",
   ]),
   STAFF: new Set<Capability>([
     // Front-desk. Can create and take payment, nothing that needs judgement.
