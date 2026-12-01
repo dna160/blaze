@@ -226,7 +226,8 @@
       "messagingSettings": "Pengaturan pesan",
       "suppressed": "Pesan ditahan",
       "rentalOrders": "Pesanan sewa",
-      "buktiPotong": "Bukti potong"
+      "buktiPotong": "Bukti potong",
+      "priceAdjustments": "Harga khusus"
     },
     "badgeGroup": "{count} menunggu di {group}",
     "badgeUnread": "{count} pesan belum dibaca",
@@ -1026,7 +1027,8 @@
   "requests": {
     "type": {
       "CANCEL": "Pembatalan",
-      "CHANGE_START_DATE": "Ubah tanggal mulai"
+      "CHANGE_START_DATE": "Ubah tanggal mulai",
+      "PRICE_ADJUSTMENT": "Harga khusus"
     },
     "status": {
       "PENDING": "Menunggu keputusan",
@@ -1583,5 +1585,65 @@
     "nameHint": "Nama ini dilihat staf lain dan dipakai untuk inisial di pojok kanan atas. Email dan peran diubah oleh admin.",
     "languageHint": "Disimpan di akun Anda, jadi berlaku di semua browser.",
     "passwordHint": "Setelah diganti, sesi Anda di perangkat lain otomatis keluar."
+  },
+  "price": {
+    "actions": {
+      "open": "Ajukan harga khusus",
+      "sent": "Permintaan harga khusus terkirim — menunggu persetujuan.",
+      "applied": "Harga khusus langsung berlaku."
+    },
+    "figures": {
+      "list": "Harga normal",
+      "agreed": "Harga disepakati",
+      "discount": "Potongan",
+      "perMonth": "{amount}/bulan",
+      "discountValue": "{amount}/bulan ({pct}%)",
+      "appliesTo": "Berlaku untuk",
+      "firstMonths": "{months} bulan pertama",
+      "wholeTerm": "seluruh masa sewa ({months} bulan)",
+      "wholeLease": "seluruh masa sewa",
+      "totalTerm": "Nilai selama masa sewa",
+      "totalValue": "{agreed} (normal {list}, hemat {discount})",
+      "adminFee": "Biaya admin",
+      "adminFeeValue": "{agreed} (standar {standard})",
+      "requestedBy": "Diajukan oleh",
+      "aboveLimit": "Potongan di atas {max}% — harus disetujui Super Admin."
+    },
+    "form": {
+      "title": "Ajukan harga khusus",
+      "listLine": "Harga normal {amount}/bulan",
+      "currentAgreed": "harga khusus sekarang {amount}/bulan",
+      "mode": "Masukkan sebagai",
+      "modeRate": "Harga per bulan",
+      "modePct": "Potongan %",
+      "modeAmount": "Potongan Rp",
+      "rateLabel": "Harga disepakati (Rp/bulan)",
+      "pctLabel": "Potongan (%)",
+      "amountLabel": "Potongan (Rp/bulan)",
+      "appliesTo": "Berlaku untuk",
+      "wholeTerm": "Seluruh masa sewa",
+      "firstMonths": "Beberapa bulan pertama",
+      "monthsLabel": "Jumlah bulan",
+      "adminFeeLabel": "Biaya admin (kosongkan = standar)",
+      "notADiscount": "Harga ini tidak lebih rendah dari harga normal.",
+      "signedQuestion": "Kontrak sudah ditandatangani. Setelah harga diubah:",
+      "reasonPlaceholder": "Mis. nego walk-in, kompetitor Rp 900rb",
+      "immediate": "Anda Super Admin: harga khusus langsung berlaku.",
+      "needsApproval": "Disetujui supervisor, finance, atau admin sampai potongan {max}%; di atasnya oleh Super Admin. Selama menunggu, kontrak dan proforma belum bisa dibuat. Deposit tetap dihitung dari harga normal.",
+      "applyNow": "Terapkan harga khusus"
+    },
+    "list": {
+      "title": "Harga khusus",
+      "intro": "Semua harga yang dinegosiasikan dalam rentang ini (menurut tanggal pengajuan): siapa yang mengajukan, siapa yang memutuskan, dan potongan yang diberikan.",
+      "loadFailed": "Gagal memuat daftar harga khusus.",
+      "requester": "Pengaju",
+      "approver": "Pemutus",
+      "requestedAt": "Diajukan",
+      "totalRequests": "Permintaan",
+      "totalApproved": "Disetujui",
+      "totalDiscount": "Total potongan disetujui",
+      "totalDiscountHint": "Selama masa sewa; sewa tanpa batas dihitung satu bulan.",
+      "empty": "Tidak ada harga khusus dalam rentang ini."
+    }
   }
 }

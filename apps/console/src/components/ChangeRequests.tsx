@@ -4,14 +4,16 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import type { AvailableUnitsForDateDto, ChangeRequestDto, ChangeRequestOptionsDto } from "@rentos/contracts";
 
+import { PriceAdjustmentForm, PriceFigures } from "@/components/PriceAdjustment";
 import { apiFetch, ApiError } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
+import { canDo } from "@/lib/capabilities";
 import { CHANGE_STATUS_STYLE, changeStatusLabel, changeTypeLabel, fmtDateTime, fmtDay, notifyChangeRequestsChanged } from "@/lib/change-requests";
 import { tr, useT } from "@/lib/i18n";
 
 /**
- * PRD go-live 2 §4 — the request forms and the request cards, shared by the
- * booking page, the workbench card, the client page and the Requests page.
+ * PRD go-live 2 §4 / §15 — the request forms and the request cards, shared by
+ * the booking page, the workbench card, the client page and the Requests page.
  */
 
 function errorText(err: unknown): string {
@@ -185,12 +187,25 @@ export function ChangeRequestForm({
 /** "Ajukan pembatalan" / "Ajukan ubah tanggal" for one booking, with the form inline. */
 export function ChangeRequestActions({ bookingId, compact = false, onChanged }: { bookingId: string; compact?: boolean; onChanged?: (created: ChangeRequestDto) => void }) {
   const { t } = useT();
-  const [open, setOpen] = useState<"CANCEL" | "CHANGE_START_DATE" | null>(null);
+  const [open, setOpen] = useState<"CANCEL" | "CHANGE_START_DATE" | "PRICE_ADJUSTMENT" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // §15.1 — anyone who can create a booking can ask for a special price. Read after mount (localStorage).
+  const [canPrice, setCanPrice] = useState(false);
+  useEffect(() => setCanPrice(canDo(authClient.getUser(), "create_booking")), []);
   const btn = compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm";
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-1.5">
+        {canPrice && (
+          <button
+            type="button"
+            onClick={() => setOpen(open === "PRICE_ADJUSTMENT" ? null : "PRICE_ADJUSTMENT")}
+            className={`rounded border border-brand-600/20 font-medium hover:bg-brand-700/5 ${btn}`}
+            data-testid="open-price-form"
+          >
+            {t("price.actions.open")}
+          </button>
+        )}
         <button type="button" onClick={() => setOpen(open === "CHANGE_START_DATE" ? null : "CHANGE_START_DATE")} className={`rounded border border-brand-600/20 font-medium hover:bg-brand-700/5 ${btn}`}>
           {t("requests.actions.date")}
         </button>
@@ -198,7 +213,18 @@ export function ChangeRequestActions({ bookingId, compact = false, onChanged }: 
           {t("requests.actions.cancel")}
         </button>
       </div>
-      {open && (
+      {open === "PRICE_ADJUSTMENT" && (
+        <PriceAdjustmentForm
+          bookingId={bookingId}
+          onCancel={() => setOpen(null)}
+          onDone={(created) => {
+            setOpen(null);
+            setNotice(created.status === "APPROVED" ? t("price.actions.applied") : t("price.actions.sent"));
+            onChanged?.(created);
+          }}
+        />
+      )}
+      {open && open !== "PRICE_ADJUSTMENT" && (
         <ChangeRequestForm
           bookingId={bookingId}
           kind={open}
@@ -296,6 +322,10 @@ export function ChangeRequestCard({ request, onChanged, showBooking = true }: { 
           {p.signedContract === "RESIGN" ? <> · {t("requests.card.resign")}</> : p.signedContract === "RECONFIRM" ? <> · {t("requests.card.reconfirm")}</> : null}
         </p>
       )}
+      {r.type === "PRICE_ADJUSTMENT" && p.price && <PriceFigures price={p.price} requestedBy={r.requestedBy.name} />}
+      {r.type === "PRICE_ADJUSTMENT" && p.signedContract ? (
+        <p className="mt-1 text-xs text-brand-700/60">{p.signedContract === "RESIGN" ? t("requests.card.resign") : t("requests.card.reconfirm")}</p>
+      ) : null}
       <p className="mt-1 text-brand-700/80">{t("requests.card.reason", { reason: r.reason })}</p>
       {r.status === "PENDING" && r.unitFree === false && (
         <p className="mt-2 rounded bg-red-50 px-3 py-2 text-red-700">{t("requests.card.unitNoLongerFree")}</p>
@@ -308,7 +338,7 @@ export function ChangeRequestCard({ request, onChanged, showBooking = true }: { 
           {r.decisionNote ? ` — ${r.decisionNote}` : ""}
         </p>
       )}
-      {r.status === "APPROVED" && result && r.type === "CHANGE_START_DATE" && (
+      {r.status === "APPROVED" && result && (r.type === "CHANGE_START_DATE" || r.type === "PRICE_ADJUSTMENT") && (
         <p className="mt-1 text-xs text-brand-700/60">
           {result.voidedInvoices?.length ? <>{t("requests.card.voided", { list: result.voidedInvoices.map((i) => i.invoiceNumber).join(", ") })} </> : null}
           {result.issuedInvoices?.length ? <>{t("requests.card.reissued", { list: result.issuedInvoices.map((i) => i.invoiceNumber).join(", ") })} </> : null}
