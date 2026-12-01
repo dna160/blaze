@@ -392,6 +392,25 @@ wipe in step 2: there is no import after it to raise the counters again.
     not confirmed unlinked: as a Gudang Aman admin, Settings → Messaging →
     unlink if it shows connected, and check its saved auto-reply text.
 
+### Walk-ins and negotiated prices (PRD part 2 §14–§15, 2026-12-01)
+
+- **Walk-in:** Persetujuan (or Pelanggan, a client page, the unit map) → **Pesanan baru**.
+  A supervisor or admin's walk-in is approved on the spot; a staff walk-in waits
+  in Persetujuan with the unit held, unless `featureFlags.walkin_staff_auto_approve`
+  is true (§12 Q11). Walk-ins default to signing on paper at the office. Check-in
+  is automatic once the contract is signed and the first payment verified.
+- **"Jangan kirim WhatsApp"** on a customer holds back every automatic message to
+  them (Pesan ditahan, `CUSTOMER_OPTED_OUT`).
+- **Special price:** "Ajukan harga khusus" on the walk-in form or the booking page.
+  Supervisors and finance approve up to `approvalPolicy.priceAdjustment.maxDiscountPct`
+  (default 10%); above that only the super admin. While pending, the contract and
+  proforma cannot be generated. Approval re-issues unpaid invoices at the agreed
+  price ("Harga disesuaikan"); paid invoices are never rewritten. The deposit stays
+  on the list price unless `featureFlags.depositNegotiable`. Invoices show only the
+  agreed price unless `featureFlags.showDiscountOnInvoice` (§12 Q13).
+- The old rental-order price override is now admins only. Keuangan → **Harga khusus**
+  lists every request with CSV export.
+
 ## 9. Storefront domain (needs B6)
 
 ```sql
