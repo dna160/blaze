@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
-import { findOrCreateCustomerAccessToken, outboundBlock, recordSuppressed, resolveMessagingConfig, type ResolvedMessagingConfig } from "@rentos/database";
+import { customerOptOutBlock, findOrCreateCustomerAccessToken, outboundBlock, recordSuppressed, resolveMessagingConfig, type ResolvedMessagingConfig } from "@rentos/database";
 import { buildMagicLinkUrl, renderMessage } from "@rentos/domain";
 
 import { RedisService } from "../common/redis/redis.service.js";
@@ -24,6 +24,8 @@ export interface NotifyParams {
   templateKey: string;
   recipient: string;
   variables: Record<string, string>;
+  /** A staff copy (ADMIN) is not held back by the customer's "don't message" choice. */
+  recipientRole?: "CUSTOMER" | "ADMIN";
 }
 
 /** The subset of Customer the router needs — passed in so callers that already loaded the row don't re-query. */
@@ -165,7 +167,10 @@ export class NotificationsService {
     // QUEUED row exists so a paused send is never mistaken for one in flight.
     // PRD go-live 2 §8.1 — the same call applies the test allowlist, so it is
     // told who the message is for.
-    const blocked = await outboundBlock(this.prisma.raw, params.tenantId, params.recipient);
+    const blocked =
+      (await outboundBlock(this.prisma.raw, params.tenantId, params.recipient)) ??
+      // PRD go-live 2 §14.3 — a customer who asked not to be messaged.
+      (await customerOptOutBlock(this.prisma.raw, params.tenantId, params.customerId, params.recipientRole));
     if (blocked) {
       await this.prisma.runInTenantContext(params.tenantId, (tx) =>
         recordSuppressed(tx, {

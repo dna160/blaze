@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
-import { assetFsm, resolveDefaultSignMethod, resolveOfflineSignDays, termEndDate } from "@rentos/domain";
+import { assetFsm, can, resolveDefaultSignMethod, resolveOfflineSignDays, termEndDate, type RoleAssignment } from "@rentos/domain";
 import {
   checkStorageAssetFree,
   computePooledAvailableCount,
@@ -12,6 +12,7 @@ import {
   listAvailableStorageAssets,
   negotiatedPrice,
   newContractFields,
+  UNIT_HOLDING_STATUSES,
   recordDepositHeldEntries,
   reissueTermScheduleSlots,
   recordInvoiceVoidedEntries,
@@ -20,7 +21,7 @@ import {
   voidScheduledInvoices,
   type Prisma,
 } from "@rentos/database";
-import type { CreateBookingResponse, PipelineBookingDto } from "@rentos/contracts";
+import type { CreateBookingResponse, PipelineBookingDto, WalkInBookingRequest, WalkInBookingResponse } from "@rentos/contracts";
 import { isKycVerified, zonedDateString, type SignedContractHandling, type SignMethodValue } from "@rentos/contracts";
 
 import { AuditService } from "../audit/audit.service.js";
@@ -155,6 +156,18 @@ export interface CreateBookingInput {
   authenticatedCustomerId?: string;
 }
 
+/**
+ * A walk-in's WhatsApp number in the stored spelling (+62…): "0812…", "62812…",
+ * "+62 812-…" all become "+62812…". Null when it is not a plausible number.
+ */
+function walkInPhone(raw: string): string | null {
+  let digits = raw.replace(/[^\d]/g, "");
+  if (digits.startsWith("0")) digits = `62${digits.slice(1)}`;
+  else if (digits.startsWith("8")) digits = `62${digits}`;
+  if (!/^\d{9,15}$/.test(digits)) return null;
+  return `+${digits}`;
+}
+
 function formatDateId(d: Date): string {
   return d.toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
 }
@@ -194,6 +207,195 @@ export class BookingService {
       return this.createStorageBooking(tenant, customer, input);
     }
     return this.createDatedBooking(tenant, customer, input);
+  }
+
+  /**
+   * PRD go-live 2 §14 — free units of a type for a window, for the walk-in
+   * form's unit picker. Same availability rule (blackout included) as the
+   * storefront and approval.
+   */
+  async walkInUnits(tenant: ResolvedTenant, q: { assetTypeId: string; locationId?: string; startDate: string; termMonths: number }) {
+    const startDate = new Date(`${q.startDate}T00:00:00.000Z`);
+    const blackoutMonths = resolveBlackoutMonths(tenant.featureFlags);
+    return this.prisma.runInTenantContext(tenant.id, async (tx) => {
+      const assetType = await tx.assetType.findUnique({ where: { id: q.assetTypeId } });
+      if (!assetType || assetType.archivedAt) throw new NotFoundException("Ukuran unit tidak ditemukan.");
+      if (assetType.bookingModel !== "RECURRING_LEASE") throw new BadRequestException("Pesanan di loket hanya untuk sewa gudang.");
+      const free = await listAvailableStorageAssets(tx, assetType.id, q.locationId, { startDate, termMonths: q.termMonths }, { blackoutMonths });
+      const held = await this.untrackedHolds(tx, free.map((u) => u.id));
+      return { assetTypeId: assetType.id, units: free.filter((u) => !held.has(u.id)) };
+    });
+  }
+
+  /**
+   * Units marked OCCUPIED or RESERVED with no booking behind them — held by a
+   * rental order, an import or by hand, which the date-based availability rule
+   * cannot see. The storefront and approval have the same blind spot (they
+   * read bookings only); at the counter, where staff hand over a key, such a
+   * unit is never offered.
+   */
+  private async untrackedHolds(tx: Prisma.TransactionClient, assetIds: string[]): Promise<Set<string>> {
+    if (assetIds.length === 0) return new Set();
+    const rows = await tx.asset.findMany({
+      where: { id: { in: assetIds }, status: { in: ["OCCUPIED", "RESERVED"] } },
+      select: { id: true, _count: { select: { bookings: { where: { status: { in: [...UNIT_HOLDING_STATUSES] } } } } } },
+    });
+    return new Set(rows.filter((r) => r._count.bookings === 0).map((r) => r.id));
+  }
+
+  /**
+   * PRD go-live 2 §14 — a walk-in entered at the counter. No storefront, no
+   * OTP: staff vouch for the customer in person. The unit is the one staff
+   * picked, checked for the window exactly as approval checks it.
+   *
+   * A creator who can approve (supervisor, admin — or staff when the branch's
+   * `walkin_staff_auto_approve` flag is on, §12 Q11) gets an APPROVED booking
+   * in the same transaction and one audit row "created and approved by";
+   * anyone else leaves it in Persetujuan with that unit held, for a one-click
+   * approval.
+   */
+  async createWalkIn(
+    tenant: ResolvedTenant,
+    actor: { id: string; roleAssignments: RoleAssignment[] },
+    input: WalkInBookingRequest,
+  ): Promise<WalkInBookingResponse> {
+    const startDate = new Date(`${input.startDate}T00:00:00.000Z`);
+    const termMonths = input.termMonths;
+    const endDate = termEndDate(startDate, termMonths);
+    const blackoutMonths = resolveBlackoutMonths(tenant.featureFlags);
+    const autoApprove =
+      can(actor.roleAssignments, "approve_booking", tenant.id) || tenant.featureFlags.walkin_staff_auto_approve === true;
+
+    // 1. The customer: an existing one, or a new one registered here.
+    let customerId = input.customerId;
+    if (customerId) {
+      const existing = await this.prisma.runInTenantContext(tenant.id, (tx) => tx.customer.findUnique({ where: { id: customerId! } }));
+      if (!existing) throw new NotFoundException("Pelanggan tidak ditemukan.");
+      if (existing.isBlocklisted) throw new ConflictException("Pelanggan ini diblokir — tidak dapat membuat pesanan baru.");
+    } else {
+      const phone = walkInPhone(input.customerPhone!);
+      if (!phone) throw new BadRequestException("Nomor WhatsApp tidak valid. Contoh: 0812 3456 7890 atau +62 812 3456 7890.");
+      const known = await this.prisma.runInTenantContext(tenant.id, (tx) => tx.customer.findUnique({ where: { tenantId_phone: { tenantId: tenant.id, phone } } }));
+      const created = await this.crm.getOrCreateByPhone(tenant.id, phone, input.customerFullName, {
+        type: input.customerType,
+        companyName: input.companyName,
+      });
+      customerId = created.id;
+      if (!known) {
+        await this.prisma.runInTenantContext(tenant.id, (tx) =>
+          tx.customer.update({
+            where: { id: created.id },
+            data: {
+              createdByUserId: actor.id,
+              ...(input.customerType === "BUSINESS" && input.pphWithheld !== undefined ? { pphWithheld: input.pphWithheld } : {}),
+            },
+          }),
+        );
+      }
+    }
+    if (input.doNotMessage !== undefined) {
+      await this.prisma.runInTenantContext(tenant.id, (tx) => tx.customer.update({ where: { id: customerId! }, data: { doNotMessage: input.doNotMessage } }));
+    }
+
+    // 2. The booking, on the unit staff picked.
+    const { booking, assetCode } = await this.prisma.runInTenantContext(tenant.id, async (tx) => {
+      const assetType = await tx.assetType.findUnique({ where: { id: input.assetTypeId } });
+      if (!assetType || assetType.archivedAt) throw new NotFoundException("Ukuran unit tidak ditemukan.");
+      if (assetType.bookingModel !== "RECURRING_LEASE") throw new BadRequestException("Pesanan di loket hanya untuk sewa gudang.");
+      const asset = await tx.asset.findUnique({ where: { id: input.assetId } });
+      if (!asset || asset.assetTypeId !== assetType.id) throw new BadRequestException("Unit yang dipilih bukan ukuran ini.");
+      if (!asset.locationId) throw new BadRequestException("Unit ini belum punya lokasi cabang.");
+      const check = await checkStorageAssetFree(tx, asset, { startDate, termMonths }, { blackoutMonths, customerId });
+      const untracked = await this.untrackedHolds(tx, [asset.id, ...check.freeUnits.map((u) => u.id)]);
+      check.freeUnits = check.freeUnits.filter((u) => !untracked.has(u.id));
+      if (!check.free || untracked.has(asset.id)) {
+        throw new ConflictException({
+          code: "UNIT_NOT_FREE",
+          message: `Unit ${asset.code} tidak tersedia untuk tanggal ini. Unit yang kosong: ${check.freeUnits.map((u) => u.code).join(", ") || "tidak ada"}.`,
+          freeUnits: check.freeUnits,
+        });
+      }
+
+      const fsm = bookingFsmFor("RECURRING_LEASE");
+      const submitted = await fsm.fire("DRAFT", "SUBMIT", {} as BookingActivationContext);
+      const status = autoApprove ? (await fsm.fire(submitted.to, "APPROVE", {} as BookingActivationContext)).to : submitted.to;
+      const created = await tx.booking.create({
+        data: {
+          tenantId: tenant.id,
+          customerId: customerId!,
+          assetTypeId: assetType.id,
+          assetId: asset.id,
+          locationId: asset.locationId,
+          bookingModel: "RECURRING_LEASE",
+          rateTier: "MONTHLY",
+          startDate,
+          endDate,
+          termMonths,
+          priceSnapshot: assetType.pricing as Prisma.InputJsonValue,
+          status,
+          channel: "WALK_IN",
+          createdByUserId: actor.id,
+          approvedByUserId: autoApprove ? actor.id : null,
+          // Waiting for approval holds the unit like a storefront request; approved needs no hold timer.
+          reservedUntil: autoApprove ? null : new Date(Date.now() + DEFAULT_RESERVATION_TTL_HOURS * 60 * 60 * 1000),
+        },
+      });
+      await this.softReserveAsset(tx, asset.id);
+      await tx.bookingEvent.create({
+        data: {
+          tenantId: tenant.id,
+          bookingId: created.id,
+          fromStatus: null,
+          toStatus: status,
+          actorType: "USER",
+          actorId: actor.id,
+          reason: autoApprove ? "Pesanan di loket — dibuat dan disetujui oleh staf yang sama" : "Pesanan di loket — menunggu persetujuan",
+        },
+      });
+      return { booking: created, assetCode: asset.code };
+    });
+
+    await this.audit.record({
+      tenantId: tenant.id,
+      actorUserId: actor.id,
+      action: autoApprove ? "BOOKING_WALK_IN_CREATED_AND_APPROVED" : "BOOKING_WALK_IN_CREATED",
+      entityType: "Booking",
+      entityId: booking.id,
+      metadata: { channel: "WALK_IN", assetCode, customerId, createdBy: actor.id, ...(autoApprove ? { approvedBy: actor.id } : {}) },
+    });
+
+    // 3. The usual messages, through notify (pause, test allowlist and "don't message" apply).
+    const customer = await this.crm.getById(tenant.id, booking.customerId);
+    if (autoApprove) {
+      const kycRequired = Boolean(tenant.featureFlags.kyc_required) && !isKycVerified(customer.kycStatus);
+      await this.notifications.notifyCustomer({
+        tenantId: tenant.id,
+        tenantSlug: tenant.slug,
+        customer,
+        templateKey: "booking_approved",
+        variables: { customerName: customer.fullName ?? "Customer" },
+        link: { purpose: kycRequired ? "KYC" : "BOOKING", next: kycRequired ? "/portal/kyc" : `/portal/bookings/${booking.id}` },
+      });
+    } else {
+      const context = await this.bookingContext(tenant.id, booking.id);
+      await this.notifications.notifyCustomer({
+        tenantId: tenant.id,
+        tenantSlug: tenant.slug,
+        customer,
+        templateKey: "booking_received",
+        variables: {
+          customerName: customer.fullName ?? "Customer",
+          assetTypeName: context.assetTypeName,
+          locationName: context.locationName ?? "",
+          startDate: formatDateId(booking.startDate),
+          termMonths: String(termMonths),
+          position: "",
+        },
+        link: { purpose: "BOOKING", next: `/portal/bookings/${booking.id}` },
+      });
+    }
+
+    return { id: booking.id, status: booking.status, customerId: booking.customerId, assetCode, approved: autoApprove };
   }
 
   /** PRD v2 §4.3/§4.4 — the storage path: term + branch, blackout-aware availability, waitlist instead of a dead end. */
@@ -549,6 +751,7 @@ export class BookingService {
             ? { id: firstInvoice.id, invoiceNumber: firstInvoice.invoiceNumber, status: firstInvoice.status, totalAmount: firstInvoice.totalAmount.toString(), dueDate: firstInvoice.dueDate.toISOString() }
             : null,
           contract: contract ? { id: contract.id, signedAt: contract.signedAt?.toISOString() ?? null, hasDocument: Boolean(contract.unsignedDocumentUrl ?? contract.documentUrl) } : null,
+          channel: b.channel,
         };
       });
     });
@@ -758,7 +961,10 @@ export class BookingService {
    */
   async generateContractAndProforma(tenant: ResolvedTenant, bookingId: string, actorUserId: string, options?: { signMethod?: SignMethodValue }) {
     // PRD go-live 2 §5.3 — staff pick how this contract is signed; the branch default otherwise.
-    const signMethod: SignMethodValue = options?.signMethod ?? resolveDefaultSignMethod(tenant.featureFlags);
+    // §14.2 — a walk-in at the counter defaults to signing on paper at the office.
+    const channelProbe = await this.prisma.runInTenantContext(tenant.id, (tx) => tx.booking.findUnique({ where: { id: bookingId }, select: { channel: true } }));
+    const signMethod: SignMethodValue =
+      options?.signMethod ?? (channelProbe?.channel === "WALK_IN" ? "OFFLINE" : resolveDefaultSignMethod(tenant.featureFlags));
     const signDeadlineAt = signMethod === "OFFLINE" ? new Date(Date.now() + resolveOfflineSignDays(tenant.featureFlags) * 86_400_000) : null;
     const blackoutMonths = resolveBlackoutMonths(tenant.featureFlags);
     const leadDays = resolveInvoiceLeadDays(tenant.featureFlags);

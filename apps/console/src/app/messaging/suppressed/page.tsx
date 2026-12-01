@@ -24,6 +24,7 @@ const REASON_TONE: Record<SuppressionCodeName, string> = {
   PAUSED: "bg-red-100 text-red-800",
   NOT_ON_TEST_ALLOWLIST: "bg-amber-100 text-amber-900",
   UNKNOWN_TENANT: "bg-slate-200 text-slate-700",
+  CUSTOMER_OPTED_OUT: "bg-sky-100 text-sky-900",
 };
 
 const PAGE_SIZE = 50;

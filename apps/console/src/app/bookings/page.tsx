@@ -7,6 +7,7 @@ import type { PipelineBookingDto, PipelineStageValue } from "@rentos/contracts";
 
 import { ChangeRequestActions } from "@/components/ChangeRequests";
 import { ConsoleShell } from "@/components/ConsoleShell";
+import { NewBookingButton } from "@/components/NewBookingButton";
 import { apiFetch, ApiError } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
 import { canDo } from "@/lib/capabilities";
@@ -48,6 +49,8 @@ export default function BookingsPage() {
   const canGenerateContract = canDo(user, "create_booking");
   const canRequestChange = canDo(user, "request_booking_change");
   const [bookings, setBookings] = useState<PipelineBookingDto[] | null>(null);
+  // PRD go-live 2 §14.4 — storefront, walk-in (counter) or Booqable.
+  const [channel, setChannel] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -102,14 +105,27 @@ export default function BookingsPage() {
   const byStage = useMemo(() => {
     const map = new Map<PipelineStageValue, PipelineBookingDto[]>();
     for (const c of COLUMNS) map.set(c.stage, []);
-    for (const b of bookings ?? []) map.get(b.pipelineStage)?.push(b);
+    for (const b of bookings ?? []) if (!channel || b.channel === channel) map.get(b.pipelineStage)?.push(b);
     return map;
-  }, [bookings]);
+  }, [bookings, channel]);
 
   return (
     <ConsoleShell>
-      <h1 className="text-2xl font-semibold">{t("workbench.title")}</h1>
-      <p className="mt-1 text-sm text-brand-700/60">{t("workbench.intro")}</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold">{t("workbench.title")}</h1>
+          <p className="mt-1 text-sm text-brand-700/60">{t("workbench.intro")}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <select value={channel} onChange={(e) => setChannel(e.target.value)} aria-label={t("channel.filter")} data-testid="workbench-channel" className="rounded border border-brand-600/20 bg-white px-2 py-2 text-sm">
+            <option value="">{t("channel.all")}</option>
+            <option value="STOREFRONT">{t("channel.STOREFRONT")}</option>
+            <option value="WALK_IN">{t("channel.WALK_IN")}</option>
+            <option value="LEGACY">{t("channel.LEGACY")}</option>
+          </select>
+          <NewBookingButton />
+        </div>
+      </div>
       {error && <p className="mt-4 rounded bg-red-50 p-2 text-sm text-red-700">{error}</p>}
       {notice && <p className="mt-4 rounded bg-green-50 p-2 text-sm text-green-700">{notice}</p>}
 
@@ -135,6 +151,11 @@ export default function BookingsPage() {
                       <Link href={`/bookings/${b.id}`} className="font-medium hover:underline">
                         {b.customer.fullName ?? b.customer.phone ?? b.customer.email ?? t("workbench.customer")}
                       </Link>
+                      {b.channel === "WALK_IN" && (
+                        <span className="ml-2 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium uppercase text-sky-900" data-testid="walkin-tag">
+                          {t("channel.walkInTag")}
+                        </span>
+                      )}
                       <p className="text-xs text-brand-700/60">
                         {b.customer.preferredChannel === "EMAIL" ? b.customer.email : b.customer.phone}
                         {b.customer.preferredChannel === "EMAIL" ? ` · ${t("workbench.viaEmail")}` : " · WhatsApp"}

@@ -46,6 +46,9 @@ export interface CsvExport {
 
 type D = ReturnType<typeof money>;
 
+/** PRD go-live 2 §14.4 — Booking.channel values. */
+const BOOKING_CHANNELS = ["STOREFRONT", "WALK_IN", "LEGACY"] as const;
+
 /** The side each ledger account grows on. Balances are reported positive on that side. */
 const NORMAL_SIDE: Record<string, "DEBIT" | "CREDIT"> = {
   ACCOUNTS_RECEIVABLE: "DEBIT",
@@ -405,7 +408,7 @@ export class ReportingService {
    */
   async salesReport(
     tenantId: string,
-    opts: { from?: string; to?: string; groupBy?: SalesGroupBy; status?: SalesTransactionStatus; method?: string },
+    opts: { from?: string; to?: string; groupBy?: SalesGroupBy; status?: SalesTransactionStatus; method?: string; channel?: string },
   ): Promise<SalesReportResponse> {
     const b = await this.branch(tenantId);
     const range = this.rangeFor(b, opts.from, opts.to);
@@ -413,6 +416,9 @@ export class ReportingService {
     const status: SalesTransactionStatus = opts.status ?? "SUCCEEDED";
     if (opts.method && !(PAYMENT_METHODS as readonly string[]).includes(opts.method)) {
       throw new BadRequestException(`method must be one of ${PAYMENT_METHODS.join(", ")}.`);
+    }
+    if (opts.channel && !(BOOKING_CHANNELS as readonly string[]).includes(opts.channel)) {
+      throw new BadRequestException(`channel must be one of ${BOOKING_CHANNELS.join(", ")}.`);
     }
     const inRange = { gte: range.start, lt: range.endExclusive };
 
@@ -436,6 +442,7 @@ export class ReportingService {
                 customer: { select: { id: true, fullName: true, companyName: true, phone: true, customerNumber: true } },
                 booking: {
                   select: {
+                    channel: true,
                     startDate: true,
                     priceSnapshot: true,
                     asset: { select: { code: true } },
@@ -451,7 +458,7 @@ export class ReportingService {
         }),
         tx.ledgerEntry.findMany({ where: { createdAt: inRange, account: "CASH", referenceType: "DEPOSIT" }, select: { entryType: true, amount: true, createdAt: true } }),
         tx.creditNote.findMany({ where: { createdAt: inRange }, select: { amount: true } }),
-        tx.booking.count({ where: { startDate: inRange, status: { notIn: [...NOT_STARTED_STATUSES] } } }),
+        tx.booking.groupBy({ by: ["channel"], where: { startDate: inRange, status: { notIn: [...NOT_STARTED_STATUSES] } }, _count: { _all: true } }),
         tx.bookingEvent.findMany({ where: { createdAt: inRange, toStatus: { in: [...ENDED_STATUSES] } }, select: { bookingId: true }, distinct: ["bookingId"] }),
       ]);
 
@@ -509,6 +516,7 @@ export class ReportingService {
 
       const wanted = (p: (typeof payments)[number]) => {
         if (opts.method && p.method !== opts.method) return false;
+        if (opts.channel && p.invoice.booking?.channel !== opts.channel) return false;
         if (status === "ALL") return true;
         if (status === "SUCCEEDED") return isReceived(p);
         return p.status === status;
@@ -539,6 +547,7 @@ export class ReportingService {
             status: p.status,
             recordedBy: staffName(p.recordedByUserId),
             verifiedBy: staffName(p.verifiedByUserId),
+            channel: p.invoice.booking?.channel ?? null,
             listPrice: price.listPrice === null ? null : String(price.listPrice),
             agreedPrice: price.agreedPrice === null ? null : String(price.agreedPrice),
             discount: price.discount === null ? null : String(price.discount),
@@ -558,13 +567,14 @@ export class ReportingService {
           paymentsReceived: { count: received.length, amount: str(receivedTotal), byMethod },
           depositsReceived: { count: depositsIn.length, amount: str(sum(depositsIn.map((e) => e.amount))) },
           depositsRefunded: { count: depositsOut.length, amount: str(refundedTotal) },
-          rentalsStarted: started,
+          rentalsStarted: started.reduce((n, g) => n + g._count._all, 0),
+          rentalsStartedByChannel: started.map((g) => ({ channel: g.channel, count: g._count._all })),
           rentalsEnded: endedEvents.length,
           creditNotes: { count: creditNotes.length, amount: str(sum(creditNotes.map((c) => c.amount))) },
           netCashIn: str(receivedTotal.minus(refundedTotal)),
         },
         periods,
-        filter: { status, method: opts.method ?? null },
+        filter: { status, method: opts.method ?? null, channel: opts.channel ?? null },
         transactions,
       };
     });
@@ -666,7 +676,7 @@ export class ReportingService {
     const report = await this.salesTransactionsFor(b, range, "ALL");
     return {
       rows: report.map((t) => this.transactionCsvRow(t)),
-      columns: ["paidAt", "invoiceNumber", "customerNumber", "customer", "contractNumber", "unit", "method", "provider", "reference", "amount", "status", "recordedBy", "verifiedBy"],
+      columns: ["paidAt", "invoiceNumber", "customerNumber", "customer", "contractNumber", "unit", "channel", "method", "provider", "reference", "amount", "status", "recordedBy", "verifiedBy"],
     };
   }
 
@@ -707,6 +717,7 @@ export class ReportingService {
       status: t.status,
       recordedBy: t.recordedBy,
       verifiedBy: t.verifiedBy,
+      channel: t.channel,
       list_price: csvAmount(t.listPrice),
       agreed_price: csvAmount(t.agreedPrice),
       discount: csvAmount(t.discount),
@@ -725,7 +736,7 @@ export class ReportingService {
       const contracts = await tx.contract.findMany({
         where: { createdAt: this.within(range) },
         include: {
-          booking: { select: { id: true, startDate: true, endDate: true, status: true, asset: { select: { code: true } }, customer: { select: { fullName: true, companyName: true, phone: true, customerNumber: true } } } },
+          booking: { select: { id: true, startDate: true, endDate: true, status: true, channel: true, asset: { select: { code: true } }, customer: { select: { fullName: true, companyName: true, phone: true, customerNumber: true } } } },
           rentalOrder: { select: { id: true, periodStart: true, periodEnd: true, status: true, asset: { select: { code: true } }, customer: { select: { fullName: true, companyName: true, phone: true, customerNumber: true } } } },
         },
         orderBy: { createdAt: "asc" },
@@ -738,6 +749,7 @@ export class ReportingService {
           customer: cust?.fullName ?? cust?.companyName ?? cust?.phone ?? null,
           unit: c.rentalOrder?.asset?.code ?? c.booking?.asset?.code ?? null,
           rentalStatus: c.rentalOrder?.status ?? c.booking?.status ?? null,
+          channel: c.booking?.channel ?? null,
           periodStart: csvDate(c.rentalOrder?.periodStart ?? c.booking?.startDate, tz),
           periodEnd: csvDate(c.rentalOrder?.periodEnd ?? c.booking?.endDate, tz),
           createdAt: csvDateTime(c.createdAt, tz),
@@ -754,7 +766,7 @@ export class ReportingService {
     });
     return {
       rows,
-      columns: ["contractNumber", "customerNumber", "customer", "unit", "rentalStatus", "periodStart", "periodEnd", "createdAt", "esignProvider", "esignStatus", "signedAt", "signedByName", "confirmedAt", "contractId", "bookingId", "rentalOrderId"],
+      columns: ["contractNumber", "customerNumber", "customer", "unit", "rentalStatus", "channel", "periodStart", "periodEnd", "createdAt", "esignProvider", "esignStatus", "signedAt", "signedByName", "confirmedAt", "contractId", "bookingId", "rentalOrderId"],
     };
   }
 
@@ -843,7 +855,7 @@ export class ReportingService {
   salesTransactionsCsv(r: SalesReportResponse): CsvExport {
     return {
       rows: r.transactions.map((t) => this.transactionCsvRow(t)),
-      columns: ["paidAt", "invoiceNumber", "customerNumber", "customer", "contractNumber", "unit", "method", "provider", "reference", "amount", "status", "recordedBy", "verifiedBy", "list_price", "agreed_price", "discount", "approved_by"],
+      columns: ["paidAt", "invoiceNumber", "customerNumber", "customer", "contractNumber", "unit", "channel", "method", "provider", "reference", "amount", "status", "recordedBy", "verifiedBy", "list_price", "agreed_price", "discount", "approved_by"],
     };
   }
 

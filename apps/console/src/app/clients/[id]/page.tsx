@@ -8,6 +8,7 @@ import type { ClientListItem } from "@rentos/contracts";
 import { ChangeRequestActions, ChangeRequestPanel } from "@/components/ChangeRequests";
 import { HEALTH_STYLE } from "@/components/ClientList";
 import { ConsoleShell } from "@/components/ConsoleShell";
+import { NewBookingButton } from "@/components/NewBookingButton";
 import { KycPanel } from "@/components/KycPanel";
 import { CustomerLegacyPaymentsBlock, LegacyPaidChip, type CustomerLegacyPayments, type LegacyInvoiceSettlement } from "@/components/LegacyPaid";
 import { SignedScanUpload } from "@/components/SignedScanUpload";
@@ -266,6 +267,9 @@ export default function ClientDetailPage() {
       <Link href="/clients" className="text-sm text-brand-700/60 hover:underline">
         {t("client.back")}
       </Link>
+      <div className="mt-2 flex justify-end">
+        <NewBookingButton customerId={customer.id} size="sm" />
+      </div>
       <div className="mt-2 flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold">

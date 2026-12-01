@@ -113,6 +113,8 @@ export interface SalesTransactionRow {
   agreedPrice: string | null;
   discount: string | null;
   approvedBy: string | null;
+  /** PRD go-live 2 §14.4 — STOREFRONT, WALK_IN or LEGACY; null for a rental-order invoice. */
+  channel: string | null;
 }
 
 export interface SalesReportResponse {
@@ -125,12 +127,14 @@ export interface SalesReportResponse {
     depositsReceived: { count: number; amount: string };
     depositsRefunded: { count: number; amount: string };
     rentalsStarted: number;
+    /** §14.4 — the rentals started in the range, by where they came from. */
+    rentalsStartedByChannel: Array<{ channel: string; count: number }>;
     rentalsEnded: number;
     creditNotes: { count: number; amount: string };
     netCashIn: string;
   };
   periods: SalesPeriodRow[];
-  filter: { status: SalesTransactionStatus; method: string | null };
+  filter: { status: SalesTransactionStatus; method: string | null; channel: string | null };
   transactions: SalesTransactionRow[];
 }
 

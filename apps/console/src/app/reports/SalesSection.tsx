@@ -38,16 +38,21 @@ function periodLabel(period: string, groupBy: SalesGroupBy): string {
   return formatDay(period);
 }
 
+
+/** PRD go-live 2 §14.4 — Booking.channel values. */
+const CHANNELS = ["STOREFRONT", "WALK_IN", "LEGACY"] as const;
 export function SalesSection({ range }: { range: ReportRangeValue }) {
   const { t } = useT();
   const [groupBy, setGroupBy] = useState<SalesGroupBy>("day");
   const [status, setStatus] = useState<SalesTransactionStatus>("SUCCEEDED");
   const [method, setMethod] = useState("");
+  // PRD go-live 2 §14.4 — storefront, walk-in (counter) or Booqable.
+  const [channel, setChannel] = useState("");
   const [hideEmpty, setHideEmpty] = useState(true);
   const [data, setData] = useState<SalesReportResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const query = `${rangeQuery(range)}&groupBy=${groupBy}&status=${status}${method ? `&method=${method}` : ""}`;
+  const query = `${rangeQuery(range)}&groupBy=${groupBy}&status=${status}${method ? `&method=${method}` : ""}${channel ? `&channel=${channel}` : ""}`;
 
   useEffect(() => {
     const token = authClient.getToken();
@@ -115,7 +120,15 @@ export function SalesSection({ range }: { range: ReportRangeValue }) {
         <Tile label={t("reports.sales.tileDepositsReceived")} value={formatIDR(s?.depositsReceived.amount)} sub={s ? t("reports.sales.depositsIncluded", { count: s.depositsReceived.count }) : undefined} />
         <Tile label={t("reports.sales.tileDepositsRefunded")} value={formatIDR(s?.depositsRefunded.amount)} sub={s ? t("reports.sales.refundCount", { count: s.depositsRefunded.count }) : undefined} />
         <Tile label={t("reports.sales.tileNet")} value={formatIDR(s?.netCashIn)} sub={t("reports.sales.netSub")} />
-        <Tile label={t("reports.sales.tileStarted")} value={s ? s.rentalsStarted : "—"} sub={t("reports.sales.startedSub")} />
+        <Tile
+          label={t("reports.sales.tileStarted")}
+          value={s ? s.rentalsStarted : "—"}
+          sub={
+            s && s.rentalsStartedByChannel?.length
+              ? s.rentalsStartedByChannel.map((c) => t("channel.countLine", { channel: t(`channel.${c.channel}`), count: c.count })).join(" · ")
+              : t("reports.sales.startedSub")
+          }
+        />
         <Tile label={t("reports.sales.tileEnded")} value={s ? s.rentalsEnded : "—"} sub={t("reports.sales.endedSub")} />
         <Tile label={t("reports.sales.tileCredit")} value={formatIDR(s?.creditNotes.amount)} sub={s ? t("reports.sales.creditCount", { count: s.creditNotes.count }) : undefined} />
       </div>
@@ -208,7 +221,18 @@ export function SalesSection({ range }: { range: ReportRangeValue }) {
                   </option>
                 ))}
               </select>
-              <DownloadCsvButton path={`/reports/export/sales-transactions.csv?${rangeQuery(range)}&status=${status}${method ? `&method=${method}` : ""}`} fallbackName="sales-transactions.csv" />
+              <select value={channel} onChange={(e) => setChannel(e.target.value)} aria-label={t("channel.filter")} data-testid="sales-channel" className="rounded border border-brand-600/20 bg-white px-2 py-1.5 text-sm">
+                <option value="">{t("channel.all")}</option>
+                {CHANNELS.map((c) => (
+                  <option key={c} value={c}>
+                    {t(`channel.${c}`)}
+                  </option>
+                ))}
+              </select>
+              <DownloadCsvButton
+                path={`/reports/export/sales-transactions.csv?${rangeQuery(range)}&status=${status}${method ? `&method=${method}` : ""}${channel ? `&channel=${channel}` : ""}`}
+                fallbackName="sales-transactions.csv"
+              />
             </div>
           }
         />
@@ -221,6 +245,7 @@ export function SalesSection({ range }: { range: ReportRangeValue }) {
                 <th className="p-3">{t("common.contractNumber")}</th>
                 <th className="p-3">{t("common.invoiceNumber")}</th>
                 <th className="p-3">{t("common.unit")}</th>
+                <th className="p-3">{t("channel.column")}</th>
                 <th className="p-3">{t("reports.sales.colMethod")}</th>
                 <th className="p-3">{t("reports.sales.colReference")}</th>
                 <th className="p-3 text-right">{t("common.amount")}</th>
@@ -246,6 +271,7 @@ export function SalesSection({ range }: { range: ReportRangeValue }) {
                     </Link>
                   </td>
                   <td className="whitespace-nowrap p-3">{tx.unit ?? "—"}</td>
+                  <td className="whitespace-nowrap p-3">{tx.channel ? t(`channel.${tx.channel}`) : "—"}</td>
                   <td className="p-3">{paymentMethodLabel(tx.method)}</td>
                   <td className="p-3">{tx.reference ?? "—"}</td>
                   <td className="whitespace-nowrap p-3 text-right tabular-nums">{formatIDR(tx.amount)}</td>
