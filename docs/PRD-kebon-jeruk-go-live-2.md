@@ -597,6 +597,9 @@ Each rule sits behind a per-branch flag, default off. The rules are: late fee, o
 8. **Domains:** what URLs for the console and storefront (e.g. `admin.citystorage.co.id`, `sewa.citystorage.co.id`)?
 9. **Privy account:** the client creates it (11-17 action item). We need sandbox credentials for §5.3.
 10. **Open from part 1:** types for STORAGE-103 and STORAGE-105, the cut-over date, and Kebon Jeruk's CS WhatsApp number for auto-reply routing (runbook B1, B2 and B8).
+11. **Walk-in approval:** when *staff* create a walk-in, does it still go to the approval queue (the default), or may staff assign the unit themselves? (§14)
+12. **Discount limits:** up to what discount can a supervisor or finance approve alone? Default: up to 10% off the list rate; above that, an org admin approves. (§15)
+13. **Discount on the invoice:** show "Harga normal / Potongan" lines, or only the agreed price? Default: only the agreed price. Can the admin fee and the deposit be negotiated too? Default: admin fee yes, deposit no. (§15)
 
 ## 13. Suggested build order
 
@@ -608,3 +611,137 @@ Each rule sits behind a per-branch flag, default off. The rules are: late fee, o
 6. §5.1–5.2 offline KYC and batches, §5.3 offline signing deadline
 7. §9.1 Indonesian console, §8.3 copy deck sent to the client
 8. P1 set: §7.2, §7.3, §8.2, §9.2, §10, then Privy once credentials exist
+9. **Added 2026-12-01:** §14 walk-in booking, then §15 negotiated price. Both are P0: without §14 there is no way to serve a customer at the counter.
+
+---
+
+## 14. Walk-in booking from the console (P0, added 2026-12-01)
+
+**Today:**
+- The only way to create a booking is the public storefront (`POST /bookings`, `booking.controller.ts:30`), which is built for a customer on their own phone.
+- The console has no "new booking" screen. This applies to **every** role, super admin included. It is a missing screen, not a missing permission: ADMIN already holds `create_booking` and `approve_booking`.
+- Everything after creation already exists in the console:
+  - approval
+  - staff KYC upload (§5.1)
+  - offline signing (§5.3)
+  - manual payment
+  - check-in
+
+### 14.1 Who can start one
+
+Any role with `create_booking` can start one: STAFF, SUPERVISOR and ADMIN, of either scope. A super admin can do the whole walk-in alone, from creation to check-in.
+
+**Approval:**
+- If the creator also holds `approve_booking` (supervisor or admin), the booking is approved in the same step with the unit they picked. One audit row records "created and approved by".
+- If the creator is STAFF, the booking lands in **Persetujuan** like a storefront booking, with the unit pre-selected. A supervisor or admin approves it with one click. This is configurable (§12 Q11).
+
+### 14.2 Flow: "Pesanan baru / New booking"
+
+Add the button on Bookings, Clients, the client page and the unit map. On the unit map, it opens with that unit filled in.
+
+1. **Customer:**
+   - Search by phone, name or customer number.
+   - Or create one: name, phone, individual or company, company name, and the PPh question for companies.
+   - Reuse `crm.getOrCreateByPhone`.
+   - No OTP; staff vouch for the customer in person. Record `createdByUserId` on the customer.
+2. **Unit and term:**
+   - Pick the unit type, then a free unit (availability and blackout checked as in approval).
+   - Pick the start date, the term and the rate tier.
+   - Show the list price, admin fee, deposit and the first payment, using the same calculation as the storefront quote.
+3. **Price (optional):** "Ajukan harga khusus / Request special price". See §15.
+4. **Save:**
+   - The booking gets `channel=WALK_IN` and `createdByUserId`.
+   - The sign method defaults to OFFLINE for walk-ins.
+5. **Continue on the booking page,** which shows a checklist so the counter knows what is left:
+   1. KYC uploaded and verified (§5.1)
+   2. Contract generated, printed, signed on materai and scanned (§5.3)
+   3. Proforma printed or sent
+   4. Payment recorded; finance verifies (existing maker-checker)
+   5. Check-in
+
+### 14.3 Messages
+
+- Send the usual booking messages to the customer's WhatsApp so they have the contract and invoice links. Respect the test allowlist (§8.1).
+- Add a "Jangan kirim WhatsApp / Don't message" checkbox for customers who don't want to receive messages.
+
+### 14.4 Reporting
+
+- Add `channel` (WALK_IN, STOREFRONT, LEGACY) to the bookings list filter, the sales report and `contracts.csv`.
+
+**Acceptance:**
+1. A super admin creates a walk-in for a new customer on STORAGE-12. KYC is uploaded at the counter, the contract signed offline, cash recorded, finance verifies, and the customer is checked in. No storefront step and no second approver are needed except for finance verification.
+2. When STAFF create the same walk-in, it waits in Persetujuan until a supervisor approves.
+
+---
+
+## 15. Negotiated price, with approval (P0, added 2026-12-01)
+
+**Today:**
+- `POST /rental-orders/:orderId/price-override` (`finance.controller.ts:112`) stores a monthly rate on a **RentalOrder**:
+  - it is SUPERVISOR or ADMIN only, applied at once, with no approval and no console screen;
+  - it covers future invoices only.
+- The term proforma and payment schedule are built from `Booking.priceSnapshot` by `generateTermPaymentSchedule`. `toPricingConfig` (`invoicing.ts:48`) drops `overrideMonthlyRate`.
+- So a negotiated price **cannot reach a booking's proforma or contract today**. FINANCE has no price capability at all.
+
+### 15.1 Request and approve
+
+Reuse the `ChangeRequest` model from §4.1 and add the type `PRICE_ADJUSTMENT`. The payload carries:
+- `monthlyRate`: the agreed monthly rent. Staff may type the rate, a % off, or a Rp amount off; the form converts it to a rate.
+- `appliesTo`: `WHOLE_TERM` (the default) or `FIRST_N_MONTHS` with `n`.
+- `adminFee`: optional; omit it to keep the standard fee.
+- `deposit`: not negotiable by default (§12 Q13). The deposit stays derived from the **list** rent unless the branch allows it.
+- `reason`: required, e.g. "nego walk-in, kompetitor Rp X".
+
+The form and the request card show:
+- list price
+- agreed price
+- discount in Rp and %
+- total value over the term
+- who asked
+
+**Who can request:** anyone with `create_booking`. They can request while creating the walk-in (§14.2 step 3) or later from the booking page.
+
+**Who can approve:** add a new capability `approve_price` and give it to SUPERVISOR, FINANCE and ADMIN.
+- The limit comes from config, in `Organization.approvalPolicy.priceAdjustment`:
+  - SUPERVISOR or FINANCE may approve up to `maxDiscountPct` (default 10%);
+  - above that, ADMIN with org scope approves.
+- The requester never approves their own request. The one exception is a super admin, whose request approves itself and is audited as self-approved, as cancellation works today.
+- Fold the existing `price_override` endpoint into this flow, or restrict it to admins, so there is no unapproved way to change a price.
+
+**Pending request:**
+- Shows on the Permintaan badge.
+- **Blocks contract and proforma generation** for that booking, with the message "Harga sedang ditinjau / Price under review".
+- Approval re-enables generation; rejection keeps the list price and notifies the requester.
+
+### 15.2 What approval changes
+
+1. Write the agreed price into `Booking.priceSnapshot`:
+   - `listPrice`: the original `basePrice`, kept for reporting;
+   - `overrideMonthlyRate`;
+   - `overrideAppliesTo`;
+   - `adminFeeOverride`;
+   - `priceAdjustmentId`.
+2. `toPricingConfig` and the term strategy honour the override, exactly as `generateRentalOrderInvoice` already does for rental orders. PPN is calculated on the agreed price.
+3. **Before the contract exists:** nothing else to do. Generation uses the agreed price.
+4. **After the proforma is issued but unpaid:** void the unpaid proforma and the scheduled cycles and re-issue them at the agreed price, with the void reason "Harga disesuaikan". Use the same mechanism as the date change (§4.3). Regenerate the contract. If it was already signed, staff choose whether to re-sign or reconfirm, as in §4.3.
+5. **After money has been paid:** the change applies only to invoices not yet paid. Paid invoices are never rewritten. Any difference becomes a credit note, which is P1, the same as §4.2.
+6. Renewals and extensions inherit the agreed rate unless the request said `FIRST_N_MONTHS`.
+
+### 15.3 On the documents
+
+- **Invoice and proforma:** by default show one rent line at the agreed price (§12 Q13). If the branch turns on `showDiscountOnInvoice`, show "Harga normal" and a "Potongan" line instead.
+- **Contract:** the price clause carries the agreed rate.
+
+### 15.4 Reporting
+
+- Sales report (§2.2) and `invoices.csv` gain columns: `list_price`, `agreed_price`, `discount`, `approved_by`.
+- New **"Harga khusus / Price adjustments"** list:
+  - filters: the date range, requester, approver and status;
+  - totals: the discount given in the range;
+  - export: CSV.
+
+**Acceptance:**
+1. Staff create a walk-in on a Rp 1,000,000/month unit and request Rp 920,000 (8%). A supervisor approves. The proforma shows Rp 920,000 rent plus PPN where PKP, and the deposit is still computed from Rp 1,000,000.
+2. A 15% request cannot be approved by a supervisor; it waits for an org admin.
+3. A price approved after the proforma was issued voids it and re-issues it with the same number series and the new amount.
+4. The price-adjustments CSV for the month lists the request with the list price, the agreed price and who approved it.
