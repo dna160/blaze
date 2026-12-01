@@ -34,7 +34,14 @@ interface PriceSnapshot {
   currency?: string;
   depositRule?: DepositRule;
   taxInclusive?: boolean;
+  /** PRD go-live 2 §15 — the agreed monthly rate, when a price was negotiated. */
+  overrideMonthlyRate?: number;
+  overrideAppliesTo?: "WHOLE_TERM" | "FIRST_N_MONTHS";
+  overrideMonths?: number;
+  listPrice?: number;
 }
+
+const rupiah = (n: number) => `Rp ${Math.round(n).toLocaleString("id-ID")}`;
 
 function asStrings(v: unknown): string[] {
   if (Array.isArray(v)) return v.filter((x): x is string => typeof x === "string");
@@ -147,7 +154,11 @@ export class DocumentsService {
     const branch = await this.branch(tenantId);
     const snapshot = ((contract.booking?.priceSnapshot ?? contract.rentalOrder?.priceSnapshot) ?? {}) as PriceSnapshot;
     const currency = snapshot.currency ?? "IDR";
-    const base = money(snapshot.basePrice ?? 0);
+    // §15.3 — the price clause carries the AGREED rate; the deposit stays on the list rate.
+    const listBase = money(snapshot.listPrice ?? snapshot.basePrice ?? 0);
+    const agreed = typeof snapshot.overrideMonthlyRate === "number" && snapshot.overrideMonthlyRate > 0 ? snapshot.overrideMonthlyRate : null;
+    const base = agreed !== null ? money(agreed) : listBase;
+    const firstMonthsOnly = agreed !== null && snapshot.overrideAppliesTo === "FIRST_N_MONTHS";
     const invoices = [...owner.invoices].filter((i) => i.status !== "VOID").sort((a, b) => (a.scheduleIndex ?? 0) - (b.scheduleIndex ?? 0));
     const proforma = invoices.find((i) => i.scheduleIndex === 0) ?? invoices[0];
     // PKP as it was when the contract was billed, not as it is today (§8.1).
@@ -159,14 +170,20 @@ export class DocumentsService {
     const tax = computeTax(base, { isTenantPkp: pkp, taxInclusive: snapshot.taxInclusive ?? false, taxRate: ppnRate });
     const heldDeposit = contract.booking?.deposits[0]?.amount;
     const depositLine = proforma?.lines.find((l) => l.lineType === "DEPOSIT")?.amount;
-    const deposit = heldDeposit ?? depositLine ?? computeDeposit(snapshot.depositRule, base);
+    const deposit = heldDeposit ?? depositLine ?? computeDeposit(snapshot.depositRule, listBase);
 
     const rate = contract.booking?.rateTier ?? "MONTHLY";
     const lines: DocLine[] = [
       {
         title: `1x ${owner.assetType.name}`,
         period: RATE_LABEL[rate] ?? rate,
-        subLine: `Storage — ${owner.asset?.code ?? "(unit to be assigned)"}`,
+        subLine:
+          `Storage — ${owner.asset?.code ?? "(unit to be assigned)"}` +
+          (agreed === null
+            ? ""
+            : firstMonthsOnly
+              ? ` · Harga khusus ${snapshot.overrideMonths} bulan pertama, selanjutnya ${rupiah(Number(listBase))}/bulan / Special price for the first ${snapshot.overrideMonths} months, then ${rupiah(Number(listBase))}/month`
+              : ` · Harga khusus / Agreed price (harga normal / list ${rupiah(Number(listBase))})`),
         amount: tax.netAmount.toFixed(2),
       },
     ];
