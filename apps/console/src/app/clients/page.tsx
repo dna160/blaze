@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 
 import { ClientList } from "@/components/ClientList";
 import { ConsoleShell } from "@/components/ConsoleShell";
+import { NewBookingButton } from "@/components/NewBookingButton";
 import { authClient } from "@/lib/auth-client";
 import { useT } from "@/lib/i18n";
 
@@ -18,8 +19,13 @@ export default function ClientsPage() {
 
   return (
     <ConsoleShell>
-      <h1 className="text-2xl font-semibold">{t("clients.title")}</h1>
-      <p className="mt-1 text-sm text-brand-700/60">{t("clients.legend")}</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold">{t("clients.title")}</h1>
+          <p className="mt-1 text-sm text-brand-700/60">{t("clients.legend")}</p>
+        </div>
+        <NewBookingButton />
+      </div>
       <div className="mt-6">
         <ClientList />
       </div>

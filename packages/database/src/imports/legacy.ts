@@ -599,7 +599,7 @@ export async function applyLegacyImport(prisma: PrismaClient, tenantId: string, 
       const existing = await tx.booking.findUnique({ where: { tenantId_legacyBookingNumber: { tenantId, legacyBookingNumber: r.bookingNumber } } });
       const booking = existing
         ? await tx.booking.update({ where: { id: existing.id }, data })
-        : await tx.booking.create({ data: { tenantId, legacyBookingNumber: r.bookingNumber, ...data } });
+        : await tx.booking.create({ data: { tenantId, legacyBookingNumber: r.bookingNumber, channel: "LEGACY", ...data } });
       if (!existing) {
         await tx.bookingEvent.create({
           data: { tenantId, bookingId: booking.id, fromStatus: null, toStatus: "ACTIVE", actorType: "SYSTEM", reason: `Imported from Booqable (booking #${r.bookingNumber})`, metadata: { legacyContractNumber: r.contractNumber } },

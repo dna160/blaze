@@ -139,6 +139,8 @@ export const PipelineBookingDtoSchema = BookingDtoSchema.extend({
     .object({ id: z.string().uuid(), invoiceNumber: z.string(), status: z.string(), totalAmount: MoneyStringSchema, dueDate: z.string().datetime() })
     .nullable(),
   contract: z.object({ id: z.string().uuid(), signedAt: z.string().datetime().nullable(), hasDocument: z.boolean() }).nullable(),
+  /** PRD go-live 2 §14.4 — STOREFRONT, WALK_IN or LEGACY. */
+  channel: z.enum(["STOREFRONT", "WALK_IN", "LEGACY"]).optional(),
 });
 export type PipelineBookingDto = z.infer<typeof PipelineBookingDtoSchema>;
 
@@ -175,3 +177,61 @@ export const GiveNoticeRequestSchema = z.object({
   noticeEffectiveDate: z.string().datetime(),
 });
 export type GiveNoticeRequest = z.infer<typeof GiveNoticeRequestSchema>;
+
+/** PRD go-live 2 §14 — where a booking came from. */
+export const BookingChannelSchema = z.enum(["STOREFRONT", "WALK_IN", "LEGACY"]);
+export type BookingChannelValue = z.infer<typeof BookingChannelSchema>;
+
+/**
+ * PRD go-live 2 §14 — a walk-in entered at the counter by staff. Either an
+ * existing customer (`customerId`) or a new one (phone + name, and for a
+ * company its name and the PPh question). No OTP: staff vouch for the
+ * customer in person. The unit is picked by staff and checked for the window.
+ */
+export const WalkInBookingRequestSchema = z
+  .object({
+    customerId: z.string().uuid().optional(),
+    customerPhone: z.string().trim().min(8).max(20).optional(),
+    customerFullName: z.string().trim().min(1).max(200).optional(),
+    customerType: CustomerTypeSchema.optional(),
+    companyName: z.string().trim().min(1).max(200).optional(),
+    /** Companies only: does the company withhold PPh on rent? */
+    pphWithheld: z.boolean().optional(),
+    /** §14.3 "Jangan kirim WhatsApp" — stored on the customer. */
+    doNotMessage: z.boolean().optional(),
+    assetTypeId: z.string().uuid(),
+    assetId: z.string().uuid(),
+    /** YYYY-MM-DD, the first day of the rental. */
+    startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    termMonths: TermMonthsSchema,
+    rateTier: RateTierSchema.optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (!v.customerId && !(v.customerPhone && v.customerFullName)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["customerPhone"], message: "Pilih pelanggan, atau isi nomor WhatsApp dan nama pelanggan baru." });
+    }
+    if (!v.customerId && v.customerType === "BUSINESS" && !v.companyName?.trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["companyName"], message: "Nama perusahaan wajib diisi untuk pelanggan perusahaan." });
+    }
+    if (v.rateTier && v.rateTier !== "MONTHLY") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["rateTier"], message: "Sewa gudang hanya bulanan (1, 3, 6 atau 12 bulan)." });
+    }
+  });
+export type WalkInBookingRequest = z.infer<typeof WalkInBookingRequestSchema>;
+
+export interface WalkInBookingResponse {
+  id: string;
+  status: string;
+  customerId: string;
+  assetCode: string;
+  /** True when the creator could approve and the booking is APPROVED already. */
+  approved: boolean;
+}
+
+/** Free units of a type at a branch for a window (§14.2 step 2). */
+export const WalkInUnitsQuerySchema = z.object({
+  assetTypeId: z.string().uuid(),
+  locationId: z.string().uuid().optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  termMonths: z.coerce.number().pipe(TermMonthsSchema),
+});

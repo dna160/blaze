@@ -1,6 +1,6 @@
 "use client";
 
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import type { BookingDto, ContractDto, InvoiceDto, PipelineBookingDto } from "@rentos/contracts";
@@ -11,6 +11,7 @@ import { ConsoleShell } from "@/components/ConsoleShell";
 import { OvertimeCharge } from "@/components/OvertimeCharge";
 import { KycPanel } from "@/components/KycPanel";
 import { SignedScanUpload } from "@/components/SignedScanUpload";
+import { WalkInChecklist } from "@/components/WalkInChecklist";
 import { apiFetch, apiFetchBlob, ApiError } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
 import { canDo } from "@/lib/capabilities";
@@ -31,6 +32,8 @@ interface BookingWithRelations extends BookingDto {
   asset: { code: string } | null;
   location: { name: string } | null;
   events: Array<{ id: string; fromStatus: string | null; toStatus: string; actorType: string; reason: string | null; createdAt: string }>;
+  /** PRD go-live 2 §14 — STOREFRONT, WALK_IN or LEGACY. */
+  channel?: "STOREFRONT" | "WALK_IN" | "LEGACY";
 }
 
 function formatIDR(amount: string | number): string {
@@ -55,6 +58,12 @@ export default function BookingDetailPage() {
   const [signMethod, setSignMethod] = useState<"ONLINE" | "OFFLINE">("ONLINE");
 
   const [changeReload, setChangeReload] = useState(0);
+  // §14 — the walk-in checklist needs to know whether the proforma's payment is recorded / verified.
+  const [proformaPayments, setProformaPayments] = useState<{ recorded: boolean; pending: boolean }>({ recorded: false, pending: false });
+  const search = useSearchParams();
+  const walkInFlag = search?.get("walkIn") ?? null;
+  const priceFlag = search?.get("price") ?? null;
+  const priceError = search?.get("priceError") ?? "";
 
   const fmtDate = (value: string | null | undefined) =>
     value ? new Date(value).toLocaleDateString(intl, { day: "numeric", month: "short", year: "numeric" }) : "—";
@@ -68,6 +77,8 @@ export default function BookingDetailPage() {
     try {
       const b = await apiFetch<BookingWithRelations>(`/bookings/${id}`, { token });
       setBooking(b);
+      // §14.2 — a walk-in signs on paper at the office unless staff choose otherwise.
+      if (b.channel === "WALK_IN") setSignMethod("OFFLINE");
       if (!["DRAFT", "WAITLISTED", "PENDING_APPROVAL", "NEEDS_INFO"].includes(b.status)) {
         // No contract yet comes back as an empty body; that is "none", not a failure to load the booking.
         const c = await apiFetch<ContractRow | null>(`/contracts/by-booking/${id}`, { token }).catch(() => null);
@@ -78,7 +89,16 @@ export default function BookingDetailPage() {
         .then((rows) => setPipeline(rows.find((r) => r.id === id) ?? null))
         .catch(() => setPipeline(null));
       apiFetch<InvoiceDto[]>("/invoices", { token })
-        .then((all) => setInvoices(all.filter((i) => i.bookingId === id).sort((a, c) => (a.scheduleIndex ?? 99) - (c.scheduleIndex ?? 99))))
+        .then((all) => {
+          const mine = all.filter((i) => i.bookingId === id).sort((a, c) => (a.scheduleIndex ?? 99) - (c.scheduleIndex ?? 99));
+          setInvoices(mine);
+          const proforma = mine.find((i) => i.status !== "VOID" && i.status !== "SCHEDULED");
+          if (proforma) {
+            apiFetch<{ payments?: Array<{ status: string }> }>(`/invoices/${proforma.id}`, { token })
+              .then((d) => setProformaPayments({ recorded: (d.payments ?? []).length > 0, pending: (d.payments ?? []).some((p) => p.status === "PENDING") }))
+              .catch(() => undefined);
+          }
+        })
         .catch(() => setInvoices([]));
     } catch {
       router.push("/bookings");
@@ -225,6 +245,32 @@ export default function BookingDetailPage() {
       </p>
       {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
       {notice && <p className="mt-2 text-sm text-green-700">{notice}</p>}
+      {walkInFlag && (
+        <p className="mt-2 rounded border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-800" data-testid="walkin-created">
+          {walkInFlag === "approved" ? t("walkIn.createdApproved") : t("walkIn.createdPending")}
+          {priceFlag === "requested" ? ` ${t("walkIn.priceRequested")}` : ""}
+        </p>
+      )}
+      {priceFlag === "failed" && (
+        <p className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" data-testid="walkin-price-failed">
+          {t("walkIn.priceFailed")}
+          {priceError ? ` (${priceError})` : ""}
+        </p>
+      )}
+
+      {booking.channel === "WALK_IN" && (
+        <WalkInChecklist
+          bookingStatus={booking.status}
+          kycStatus={booking.customer.kycStatus}
+          contract={contract ? { id: contract.id, signedAt: contract.signedAt ?? null, hasDocument: Boolean(contract.unsignedDocumentUrl ?? contract.documentUrl) } : null}
+          proforma={(() => {
+            const p = invoices.find((i) => i.status !== "VOID" && i.status !== "SCHEDULED");
+            return p ? { id: p.id, invoiceNumber: p.invoiceNumber, status: p.status } : null;
+          })()}
+          paymentRecorded={proformaPayments.recorded}
+          paymentPendingVerification={proformaPayments.pending}
+        />
+      )}
 
       {isTermLease && pipeline && stage && stage !== "ACTIVE" && stage !== "CLOSED" && (
         <div className="mt-6 rounded-lg border border-brand-600/10 bg-white p-5">
@@ -405,7 +451,7 @@ export default function BookingDetailPage() {
         )}
 
       {contract && (
-        <div className="mt-6 rounded-lg border border-brand-600/10 bg-white p-5">
+        <div id="contract" className="mt-6 rounded-lg border border-brand-600/10 bg-white p-5">
           <h2 className="font-medium">
             {t("booking.agreement")}
             {contract.contractNumber ? <> — {t("booking.contractNo", { number: contract.contractNumber })}</> : null}
@@ -479,7 +525,7 @@ export default function BookingDetailPage() {
       )}
 
       {booking.status === "APPROVED" && !["VERIFIED", "VERIFIED_LEGACY"].includes(booking.customer.kycStatus) && (
-        <div className="mt-6">
+        <div id="kyc" className="mt-6">
           <KycPanel customerId={booking.customer.id} bookingId={booking.id} onChanged={() => void load()} />
         </div>
       )}

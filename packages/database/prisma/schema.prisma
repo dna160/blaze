@@ -86,6 +86,13 @@ enum AssetStatus {
 /// Appendix B). Which subset is legal for a given booking is enforced by the
 /// state machine in @rentos/domain, not by this enum — Postgres only needs
 /// to know the value is one of these.
+/// PRD go-live 2 §14 — where a booking came from.
+enum BookingChannel {
+  STOREFRONT
+  WALK_IN
+  LEGACY
+}
+
 enum BookingStatus {
   DRAFT
   /// RECURRING_LEASE only (PRD v2 §7): submitted while the chosen size/branch
@@ -530,6 +537,13 @@ model Customer {
   isBlocklisted    Boolean         @default(false) @map("is_blocklisted")
   blocklistReason  String?         @map("blocklist_reason")
   notes            String?
+  /// PRD go-live 2 §14.3 — "Jangan kirim WhatsApp": no automatic message
+  /// reaches this customer (recorded SUPPRESSED, code CUSTOMER_OPTED_OUT).
+  /// Staff replying by hand in the inbox is not affected.
+  doNotMessage     Boolean         @default(false) @map("do_not_message")
+  /// The staff member who registered the customer at the counter (no OTP:
+  /// staff vouch for them in person). Null for storefront / imported customers.
+  createdByUserId  String?         @map("created_by_user_id") @db.Uuid
   createdAt        DateTime        @default(now()) @map("created_at")
   updatedAt        DateTime        @updatedAt @map("updated_at")
 
@@ -789,6 +803,11 @@ model Booking {
   /// The recurring-invoice job never bills a cycle starting on or before it,
   /// so a customer who prepaid in Booqable is not invoiced again.
   paidThrough         DateTime?     @map("paid_through")
+  /// PRD go-live 2 §14 — how the booking came in: the storefront, the counter
+  /// (a staff member in the console), or the Booqable import.
+  channel             BookingChannel @default(STOREFRONT)
+  /// The staff member who entered a walk-in at the counter. Null otherwise.
+  createdByUserId     String?       @map("created_by_user_id") @db.Uuid
   createdAt           DateTime      @default(now()) @map("created_at")
   updatedAt           DateTime      @updatedAt @map("updated_at")
 

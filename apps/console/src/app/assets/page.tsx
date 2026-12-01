@@ -7,6 +7,7 @@ import { unitSizeLabel } from "@rentos/contracts";
 
 import { ArrearsChip, type ArrearsInfo } from "@/components/ArrearsBadge";
 import { ConsoleShell } from "@/components/ConsoleShell";
+import { NewBookingButton } from "@/components/NewBookingButton";
 import { CsvImportPanel } from "@/components/CsvImportPanel";
 import { apiFetch } from "@/lib/api";
 import { authClient, isOrgAdmin } from "@/lib/auth-client";
@@ -296,6 +297,11 @@ export default function AssetsPage() {
                 </button>
               </div>
               {selected.statusReason && <p className="mt-2 text-sm text-brand-700/70">{t("assets.reason", { reason: selected.statusReason })}</p>}
+              {selected.status === "AVAILABLE" && (
+                <div className="mt-3">
+                  <NewBookingButton assetId={selected.id} size="sm" />
+                </div>
+              )}
               {selected.bookings[0] ? (
                 <dl className="mt-3 grid grid-cols-3 gap-4 text-sm">
                   <div>

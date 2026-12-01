@@ -67,8 +67,9 @@ export class ReportingController {
     @Query("groupBy") groupBy?: string,
     @Query("status") status?: string,
     @Query("method") method?: string,
+    @Query("channel") channel?: string,
   ) {
-    return this.reporting.salesReport(tenantId, { from, to, groupBy: this.groupBy(groupBy), status: this.status(status), method: method || undefined });
+    return this.reporting.salesReport(tenantId, { from, to, groupBy: this.groupBy(groupBy), status: this.status(status), method: method || undefined, channel: channel || undefined });
   }
 
   // ── CSV (go-live 2 §2.4) ──────────────────────────────────────────────────
@@ -130,9 +131,10 @@ export class ReportingController {
     @Query("to") to?: string,
     @Query("status") status?: string,
     @Query("method") method?: string,
+    @Query("channel") channel?: string,
   ) {
     const branch = await this.reporting.branch(tenantId);
-    const report = await this.reporting.salesReport(tenantId, { from, to, status: this.status(status), method: method || undefined });
+    const report = await this.reporting.salesReport(tenantId, { from, to, status: this.status(status), method: method || undefined, channel: channel || undefined });
     this.sendCsv(res, branch, "sales-transactions", report.range, this.reporting.salesTransactionsCsv(report));
   }
 
