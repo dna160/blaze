@@ -185,7 +185,18 @@ export function ChangeRequestForm({
 // ----------------------------------------------------- buttons opening it
 
 /** "Ajukan pembatalan" / "Ajukan ubah tanggal" for one booking, with the form inline. */
-export function ChangeRequestActions({ bookingId, compact = false, onChanged }: { bookingId: string; compact?: boolean; onChanged?: (created: ChangeRequestDto) => void }) {
+export function ChangeRequestActions({
+  bookingId,
+  compact = false,
+  bookingChanges = true,
+  onChanged,
+}: {
+  bookingId: string;
+  compact?: boolean;
+  /** False once the rental has started: only the special-price request (§15) is still offered. */
+  bookingChanges?: boolean;
+  onChanged?: (created: ChangeRequestDto) => void;
+}) {
   const { t } = useT();
   const [open, setOpen] = useState<"CANCEL" | "CHANGE_START_DATE" | "PRICE_ADJUSTMENT" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -206,12 +217,16 @@ export function ChangeRequestActions({ bookingId, compact = false, onChanged }: 
             {t("price.actions.open")}
           </button>
         )}
-        <button type="button" onClick={() => setOpen(open === "CHANGE_START_DATE" ? null : "CHANGE_START_DATE")} className={`rounded border border-brand-600/20 font-medium hover:bg-brand-700/5 ${btn}`}>
-          {t("requests.actions.date")}
-        </button>
-        <button type="button" onClick={() => setOpen(open === "CANCEL" ? null : "CANCEL")} className={`rounded border border-red-300 font-medium text-red-600 hover:bg-red-50 ${btn}`}>
-          {t("requests.actions.cancel")}
-        </button>
+        {bookingChanges && (
+          <>
+            <button type="button" onClick={() => setOpen(open === "CHANGE_START_DATE" ? null : "CHANGE_START_DATE")} className={`rounded border border-brand-600/20 font-medium hover:bg-brand-700/5 ${btn}`}>
+              {t("requests.actions.date")}
+            </button>
+            <button type="button" onClick={() => setOpen(open === "CANCEL" ? null : "CANCEL")} className={`rounded border border-red-300 font-medium text-red-600 hover:bg-red-50 ${btn}`}>
+              {t("requests.actions.cancel")}
+            </button>
+          </>
+        )}
       </div>
       {open === "PRICE_ADJUSTMENT" && (
         <PriceAdjustmentForm
